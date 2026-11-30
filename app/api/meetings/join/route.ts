@@ -7,9 +7,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerClient } from '@/lib/supabase/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
-import { getAuthoritativePersonnel } from '@/lib/ess/queries';
 import { getSFUService } from '@/lib/meetings/sfu';
-import { getMeetingById, updateMeetingStatus } from '@/lib/meetings/queries';
+import { getMeetingById, updateMeetingStatus, verifyFacilitatorMeetingAccess } from '@/lib/meetings/queries';
+import { validateMeetingProviderReadiness } from '@/lib/meetings/provider-readiness';
+import { registerMeetingParticipant } from '@/lib/meetings/recording-service';
 
 export async function POST(req: NextRequest) {
   try {
@@ -76,37 +77,15 @@ export async function POST(req: NextRequest) {
       isHost = true;
       participantRole = 'HOST';
     } else if (userRole === 'Facilitator') {
-      // Authoritative personnel lookup: auth.uid() -> personnel.user_id -> personnel.id
-      const personnelRes = await getAuthoritativePersonnel().catch(() => null);
-      const persId = personnelRes?.personnel?.id;
-      if (!persId) {
-        return NextResponse.json(
-          { error: 'UNAUTHORIZED_MEETING_ACCESS', message: 'No authoritative personnel profile found for this facilitator.' },
-          { status: 403 }
-        );
-      }
-
-      let isAssigned = Boolean(persId && meeting.facilitatorId === persId);
-
-      if (!isAssigned && meeting.cohortId) {
-        const { data: assignedCohort } = await supabase
-          .from('cohorts')
-          .select('id')
-          .eq('id', meeting.cohortId)
-          .eq('lead_facilitator_id', persId)
-          .eq('tenant_id', tenantId)
-          .maybeSingle();
-
-        if (assignedCohort) {
-          isAssigned = true;
-        }
-      }
-
-      if (!isAssigned) {
+      // Phase 2B.6.43 (DEC-41-02 & DEC-41-04): Unified active-personnel & 3-source assignment check
+      const facAuth = await verifyFacilitatorMeetingAccess(supabase, session, meeting);
+      if (!facAuth.authorized) {
         return NextResponse.json(
           {
-            error: 'UNAUTHORIZED_MEETING_ACCESS',
-            message: 'You are not assigned as a facilitator to this meeting or its cohort.',
+            error: facAuth.reason || 'UNAUTHORIZED_MEETING_ACCESS',
+            message:
+              facAuth.message ||
+              'You are not assigned as an active facilitator to this meeting, its cohort, or its training session.',
           },
           { status: 403 }
         );
@@ -182,75 +161,112 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // If meeting was SCHEDULED and host joins, transition to LIVE
-    if (isHost && meeting.status === 'SCHEDULED') {
-      await updateMeetingStatus(meeting.id, 'LIVE');
-    }
-
-    // Reject unrecognised or legacy unsupported providers
-    if (meeting.sfuProvider !== 'livekit' && meeting.sfuProvider !== 'google_meet') {
+    // Phase 2B.6.45 & 2B.6.47 (AUTH-1M / AUTH-1O): Validate provider selection & Google Meet URL
+    // via shared provider-readiness helper BEFORE transitioning a SCHEDULED meeting to LIVE.
+    // LiveKit config & token signing continue through the existing LiveKit block below (verifyLiveKitConfig: false).
+    const readiness = await validateMeetingProviderReadiness(meeting, { verifyLiveKitConfig: false });
+    if (!readiness.ready) {
       return NextResponse.json(
         {
-          error: 'PROVIDER_UNSUPPORTED',
-          message: `The meeting provider '${meeting.sfuProvider}' is not supported.`,
+          error: readiness.error,
+          message: readiness.message,
         },
-        { status: 400 }
+        { status: readiness.status }
       );
     }
 
-    // Google Meet Provider handling: redirect directly without issuing LiveKit tokens
-    if (meeting.sfuProvider === 'google_meet') {
-      if (!meeting.providerRoomUrl || !meeting.providerRoomUrl.trim()) {
-        return NextResponse.json(
-          {
-            error: 'INVALID_PROVIDER_URL',
-            message: 'Google Meet conference URL is missing for this meeting.',
-          },
-          { status: 400 }
-        );
-      }
-
-      try {
-        const parsed = new URL(meeting.providerRoomUrl.trim());
-        if (parsed.protocol !== 'https:' || parsed.hostname !== 'meet.google.com' || !/^\/[a-z0-9\-]+$/i.test(parsed.pathname)) {
+    // Google Meet Provider handling: URL already validated BEFORE transitioning SCHEDULED -> LIVE
+    if (readiness.provider === 'google_meet') {
+      // Transition SCHEDULED -> LIVE only after Google Meet URL validation succeeds
+      if (isHost && meeting.status === 'SCHEDULED') {
+        const startRes = await updateMeetingStatus(meeting.id, 'LIVE');
+        if (!startRes.success) {
           return NextResponse.json(
             {
-              error: 'INVALID_MEETING_URL',
-              message: 'Google Meet conference URL is invalid or malformed.',
+              error: startRes.code || 'MEETING_START_FAILED',
+              message: startRes.error || 'Unable to start meeting.',
             },
-            { status: 400 }
+            { status: 409 }
           );
         }
-      } catch {
-        return NextResponse.json(
-          {
-            error: 'INVALID_MEETING_URL',
-            message: 'Google Meet conference URL is invalid or malformed.',
-          },
-          { status: 400 }
-        );
       }
 
       return NextResponse.json({
         success: true,
         provider: 'google_meet',
         sfuProvider: 'google_meet',
-        redirectUrl: meeting.providerRoomUrl.trim(),
+        redirectUrl: readiness.redirectUrl,
       });
     }
 
-    const sfu = getSFUService();
+    // LiveKit Provider handling (Phase 2B.6.53 — AUTH-1U / DEC-50-01 / F-46-02):
+    // 1. Read-only consent evaluation (zero DB writes) BEFORE LiveKit token signing.
+    // 2. LiveKit initialization & stateless JWT signing.
+    // 3. Meeting activation (SCHEDULED -> LIVE) when isHost && SCHEDULED.
+    // 4. Authoritative participant registration AFTER token signing & activation succeed.
+    //    On failure: return 503 PARTICIPANT_REGISTRATION_FAILED with no token and no LIVE rollback.
     const authName =
       (session.user.user_metadata?.full_name as string) ||
       (session.user.user_metadata?.name as string) ||
       session.user.email;
     const pName = authName || 'Participant';
 
-    // Register active participant and synchronize consent restrictions
-    let canPublish = true;
-    let requiresConsent = false;
+    const consentSession = meeting.recordingMetadata?.consent_session;
+    const isRecordingActive = meeting.recordingStatus === 'RECORDING';
+    const isConsentActive = Boolean(
+      consentSession && ['PENDING_CONSENT', 'ALL_GRANTED', 'ACTIVE_RECORDING'].includes(consentSession.status)
+    );
+    let canPublish = !(isRecordingActive || isConsentActive);
+    let requiresConsent = isRecordingActive || isConsentActive;
+
+    let sfu;
+    let tokenResult;
     try {
-      const { registerMeetingParticipant } = await import('@/lib/meetings/recording-service');
+      sfu = getSFUService();
+      tokenResult = await sfu.generateParticipantToken({
+        roomId: meeting.publicId,
+        participantId: session.user.id,
+        participantName: pName,
+        isHost,
+        role: participantRole,
+        canPublish,
+      });
+    } catch (providerErr: unknown) {
+      const statusCode =
+        typeof (providerErr as { statusCode?: unknown })?.statusCode === 'number'
+          ? (providerErr as { statusCode: number }).statusCode
+          : 503;
+      const errCode =
+        typeof (providerErr as { code?: unknown })?.code === 'string'
+          ? (providerErr as { code: string }).code
+          : 'PROVIDER_INIT_FAILED';
+      const errMsg =
+        providerErr instanceof Error ? providerErr.message : 'Unable to initialize meeting provider.';
+      return NextResponse.json(
+        {
+          error: errCode,
+          message: errMsg,
+        },
+        { status: statusCode }
+      );
+    }
+
+    // Transition SCHEDULED -> LIVE only after LiveKit provider initialization & token generation succeed
+    if (isHost && meeting.status === 'SCHEDULED') {
+      const startRes = await updateMeetingStatus(meeting.id, 'LIVE');
+      if (!startRes.success) {
+        return NextResponse.json(
+          {
+            error: startRes.code || 'MEETING_START_FAILED',
+            message: startRes.error || 'Unable to start meeting.',
+          },
+          { status: 409 }
+        );
+      }
+    }
+
+    // Authoritative participant registration AFTER provider init/token & activation succeed (DEC-50-01 Option A).
+    try {
       const regRes = await registerMeetingParticipant({
         meetingId: meeting.id,
         participantId: session.user.id,
@@ -258,20 +274,46 @@ export async function POST(req: NextRequest) {
         role: participantRole,
         session,
       });
+      if (!regRes || typeof regRes.canPublish !== 'boolean' || typeof regRes.requiresConsent !== 'boolean') {
+        return NextResponse.json(
+          {
+            error: 'PARTICIPANT_REGISTRATION_FAILED',
+            message: 'Unable to register participant for this session. Please retry joining.',
+          },
+          { status: 503 }
+        );
+      }
+      if (regRes.canPublish !== canPublish) {
+        tokenResult = await sfu.generateParticipantToken({
+          roomId: meeting.publicId,
+          participantId: session.user.id,
+          participantName: pName,
+          isHost,
+          role: participantRole,
+          canPublish: regRes.canPublish,
+        });
+      }
       canPublish = regRes.canPublish;
       requiresConsent = regRes.requiresConsent;
-    } catch (_) {
-      // Safe fallback
+    } catch (regErr: unknown) {
+      const regStatus =
+        typeof (regErr as { statusCode?: unknown })?.statusCode === 'number' &&
+        (regErr as { statusCode: number }).statusCode === 403
+          ? 403
+          : 503;
+      const regCode = regStatus === 403 ? 'UNAUTHORIZED_MEETING_ACCESS' : 'PARTICIPANT_REGISTRATION_FAILED';
+      const regMessage =
+        regStatus === 403
+          ? 'You are not authorized to register for this meeting.'
+          : 'Unable to register participant for this session. Please retry joining.';
+      return NextResponse.json(
+        {
+          error: regCode,
+          message: regMessage,
+        },
+        { status: regStatus }
+      );
     }
-
-    const tokenResult = await sfu.generateParticipantToken({
-      roomId: meeting.publicId,
-      participantId: session.user.id,
-      participantName: pName,
-      isHost,
-      role: participantRole,
-      canPublish,
-    });
 
     return NextResponse.json({
       success: true,
@@ -285,7 +327,10 @@ export async function POST(req: NextRequest) {
       sfuProvider: 'livekit',
       token: tokenResult.token,
       serverUrl: tokenResult.serverUrl,
-      meeting,
+      meeting:
+        isHost && meeting.status === 'SCHEDULED'
+          ? { ...meeting, status: 'LIVE' }
+          : meeting,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Internal Server Error';

@@ -14,6 +14,12 @@
  */
 
 import crypto from 'crypto';
+import {
+  GOOGLE_MEET_URL_REGEX,
+  isValidGoogleMeetUrl,
+} from '@/lib/meetings/google-meet-url';
+
+export { GOOGLE_MEET_URL_REGEX, isValidGoogleMeetUrl };
 
 export class GoogleMeetError extends Error {
   code: string;
@@ -28,31 +34,19 @@ export class GoogleMeetError extends Error {
 }
 
 /**
- * Strict regex for canonical Google Meet meeting URLs.
- * Real Google Meet meetings have a 10-character code in 3-4-3 format (e.g. abc-defg-hij).
- */
-export const GOOGLE_MEET_URL_REGEX = /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}(\?.*)?$/;
-
-/**
- * Validates whether a given URL is a real, well-formed Google Meet URL.
- */
-export function isValidGoogleMeetUrl(url: string | null | undefined): boolean {
-  if (!url || typeof url !== 'string') return false;
-  const trimmed = url.trim();
-  return GOOGLE_MEET_URL_REGEX.test(trimmed);
-}
-
-/**
- * Normalizes a Google Meet URL by trimming whitespace and standardizing protocol.
+ * Normalizes a newly submitted Google Meet URL by trimming outer paste whitespace
+ * before strict canonical validation (new-input submission path only; stored DB values
+ * must be validated exact-as-stored via isValidGoogleMeetUrl without trimming).
  */
 export function normalizeGoogleMeetUrl(url: string): string {
-  if (!isValidGoogleMeetUrl(url)) {
+  const candidate = typeof url === 'string' ? url.trim() : '';
+  if (!isValidGoogleMeetUrl(candidate)) {
     throw new GoogleMeetError(
       'INVALID_GOOGLE_MEET_URL',
       'The provided URL is not a valid Google Meet link. Format must match https://meet.google.com/xxx-yyyy-zzz'
     );
   }
-  return url.trim();
+  return candidate;
 }
 
 export interface GoogleMeetConferenceResult {
@@ -371,6 +365,13 @@ export async function createOrValidateGoogleMeet({
       throw new GoogleMeetError('CALENDAR_API_FAILURE', 'Google Calendar API conference creation failed.', 502);
     }
     if (connection._testMockMeetUrl) {
+      if (!isValidGoogleMeetUrl(connection._testMockMeetUrl)) {
+        throw new GoogleMeetError(
+          'CONFERENCE_DATA_MISSING',
+          'Configured mock Google Meet conference link is not a valid canonical Google Meet URL.',
+          502
+        );
+      }
       return {
         meetUrl: connection._testMockMeetUrl,
         conferenceId: 'cpk-mtng-liv',
@@ -493,7 +494,7 @@ export async function createOrValidateGoogleMeet({
   }
 
   return {
-    meetUrl: normalizeGoogleMeetUrl(hangoutLink),
+    meetUrl: hangoutLink,
     calendarEventId: res.body?.id,
     conferenceId: res.body?.conferenceData?.conferenceId,
     createdVia: 'GOOGLE_CALENDAR_API',

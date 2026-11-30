@@ -11,6 +11,7 @@ import { getAuthoritativeSession } from '@/lib/auth/server';
 import { createServerClient } from '@/lib/supabase/server';
 import { getSFUService } from '@/lib/meetings/sfu';
 import { saveMeetingRecord } from '@/lib/meetings/queries';
+import { normalizeGoogleMeetUrl, createOrValidateGoogleMeet } from '@/lib/meetings/google-meet';
 import type { Meeting } from '@/types/meetings';
 
 function generatePublicId(): string {
@@ -31,7 +32,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
     }
 
-    const allowedRoles = ['Super Admin', 'Finance Manager', 'Facilitator'];
+    // Phase 2B.6.43 (DEC-41-03 & Scope E): Strictly Super Admin and Finance Manager may create meetings.
+    // Facilitators may view, start, and join authorized meetings only (not create).
+    const allowedRoles = ['Super Admin', 'Finance Manager'];
     if (!allowedRoles.includes(session.role)) {
       return NextResponse.json(
         { error: 'Forbidden: Insufficient permissions to schedule meetings.' },
@@ -251,14 +254,18 @@ export async function POST(req: NextRequest) {
       }
     } else if (rawProvider === 'google_meet') {
       try {
-        const { createOrValidateGoogleMeet } = await import('@/lib/meetings/google-meet');
+        const suppliedCustomUrl = customGoogleMeetUrl || googleMeetUrl || null;
+        const normalizedCustomUrl =
+          typeof suppliedCustomUrl === 'string' && suppliedCustomUrl.trim()
+            ? normalizeGoogleMeetUrl(suppliedCustomUrl)
+            : null;
         const meetResult = await createOrValidateGoogleMeet({
           tenantId,
           title: title.trim(),
           description: (description || '').trim() || null,
           scheduledStart: startIso,
           scheduledEnd: endIso,
-          customGoogleMeetUrl: customGoogleMeetUrl || googleMeetUrl || null,
+          customGoogleMeetUrl: normalizedCustomUrl,
           idempotencyKey: publicId,
           publicId,
         });

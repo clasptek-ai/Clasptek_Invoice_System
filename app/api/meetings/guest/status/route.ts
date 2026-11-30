@@ -2,13 +2,30 @@
  * app/api/meetings/guest/status/route.ts — Clasptek Meetings LiveKit Only
  * Public polling endpoint for guests waiting in the waiting room.
  * Requires both requestId and requestToken.
- * Returns LiveKit token only when status is APPROVED.
+ * Returns LiveKit token only when status is APPROVED (DEC-63-01: no Google Meet sentinel).
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getGuestRequestByToken } from '@/lib/meetings/guest-requests';
+import { lookupGuestRequestByToken } from '@/lib/meetings/guest-requests';
+import { checkRateLimit, getClientIp } from '@/lib/utils/rate-limit';
+import { apiErrorResponse } from '@/lib/utils/api-error';
 
 export async function GET(req: NextRequest) {
+  const ip = getClientIp(req);
+  const rate = checkRateLimit(`guest_status:${ip}`, 60, 60_000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      {
+        error: 'RATE_LIMITED',
+        message: 'Too many status polling requests. Please slow down.',
+      },
+      {
+        status: 429,
+        headers: { 'Retry-After': String(rate.retryAfterSeconds) },
+      }
+    );
+  }
+
   try {
     const { searchParams } = new URL(req.url);
     const requestId = searchParams.get('requestId');
@@ -21,7 +38,18 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const record = await getGuestRequestByToken(requestId, requestToken);
+    const lookup = await lookupGuestRequestByToken(requestId, requestToken);
+    if (!lookup.ok) {
+      return NextResponse.json(
+        {
+          error: 'SERVICE_UNAVAILABLE',
+          message: 'Unable to check guest access status right now. Please try again shortly.',
+        },
+        { status: 503 }
+      );
+    }
+
+    const record = lookup.data;
     if (!record) {
       return NextResponse.json({ error: 'REQUEST_NOT_FOUND', message: 'Guest request not found.' }, { status: 404 });
     }
@@ -35,13 +63,10 @@ export async function GET(req: NextRequest) {
     }
 
     if (record.status === 'APPROVED') {
-      const isGoogleMeet = record.livekitToken === 'GOOGLE_MEET' || (record.livekitServerUrl && record.livekitServerUrl.includes('meet.google.com'));
       return NextResponse.json({
         status: 'APPROVED',
-        provider: isGoogleMeet ? 'google_meet' : 'livekit',
-        redirectUrl: isGoogleMeet ? (record.livekitServerUrl || null) : undefined,
-        token: isGoogleMeet ? undefined : record.livekitToken,
-        serverUrl: isGoogleMeet ? undefined : record.livekitServerUrl,
+        token: record.livekitToken,
+        serverUrl: record.livekitServerUrl,
         guestName: record.guestName,
         message: 'Access approved! Joining classroom...',
       });
@@ -68,7 +93,6 @@ export async function GET(req: NextRequest) {
       requestedAt: record.requestedAt,
     });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Internal Server Error';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return apiErrorResponse(err, 500, 'Unable to check guest access status.');
   }
 }

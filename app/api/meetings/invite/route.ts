@@ -6,16 +6,18 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthoritativeSession } from '@/lib/auth/server';
+import { requireAuth } from '@/lib/auth/server';
+import { getAuthoritativePersonnel } from '@/lib/ess/queries';
 import { getMeetingById } from '@/lib/meetings/queries';
+import { isValidGoogleMeetUrl } from '@/lib/meetings/google-meet-url';
 
 export async function POST(req: NextRequest) {
   try {
-    const session = await getAuthoritativeSession();
-
-    if (!session || !session.user) {
-      return NextResponse.json({ error: 'UNAUTHORIZED', message: 'Authentication required' }, { status: 401 });
-    }
+    const auth = await requireAuth(req, {
+      allowedRoles: ['Super Admin', 'Finance Manager', 'Staff', 'Facilitator'],
+    });
+    if (auth.errorResponse) return auth.errorResponse;
+    const { session } = auth;
 
     const tenantId = session.tenantId;
     if (!tenantId) {
@@ -42,6 +44,18 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'MEETING_NOT_FOUND', message: 'Meeting not found' }, { status: 404 });
     }
 
+    // Facilitator host ownership verification
+    if (session.role === 'Facilitator') {
+      const personnelRes = await getAuthoritativePersonnel().catch(() => null);
+      const persId = personnelRes?.personnel?.id;
+      if (!persId || meeting.facilitatorId !== persId) {
+        return NextResponse.json(
+          { error: 'FORBIDDEN', message: 'You are not authorized to invite participants to this meeting.' },
+          { status: 403 }
+        );
+      }
+    }
+
     if (!Array.isArray(recipients) || recipients.length === 0) {
       return NextResponse.json({ error: 'At least one recipient email is required' }, { status: 400 });
     }
@@ -56,7 +70,35 @@ export async function POST(req: NextRequest) {
 
     const isGoogleMeet = meeting.sfuProvider === 'google_meet' || (meeting.sfuProvider as string) === 'GOOGLE_MEET';
     const origin = process.env.NEXT_PUBLIC_APP_URL || 'https://app.clasptek.org';
-    const meetUrl = `${origin}/meet/${meeting.publicId}`;
+    let meetUrl: string;
+    if (isGoogleMeet) {
+      // Phase 2B.6.53 (DEC-50-08 / DEC-50-09 / DEC-50-10): Validate stored Google Meet URL
+      // strictly BEFORE email dispatch or fallback mailto generation.
+      if (!meeting.providerRoomUrl || !meeting.providerRoomUrl.trim()) {
+        return NextResponse.json(
+          {
+            error: 'NO_MEETING_URL',
+            message: 'Google Meet conference URL is missing for this meeting.',
+          },
+          { status: 400 }
+        );
+      }
+      // Phase 2B.6.58 (AUTH-1Z / PA-57-01 / DEC-50-09 & DEC-50-10):
+      // Validate the exact stored Google Meet URL without trimming or rewriting.
+      const storedMeetUrl = meeting.providerRoomUrl;
+      if (!isValidGoogleMeetUrl(storedMeetUrl)) {
+        return NextResponse.json(
+          {
+            error: 'INVALID_MEETING_URL',
+            message: 'Google Meet conference URL is invalid or malformed.',
+          },
+          { status: 400 }
+        );
+      }
+      meetUrl = storedMeetUrl;
+    } else {
+      meetUrl = `${origin}/meet/${meeting.publicId}`;
+    }
     const platformName = isGoogleMeet ? 'Google Meet' : 'Clasptek LiveKit Classroom';
 
     const subject = `Invitation: ${meeting.title} — ${platformName}`;

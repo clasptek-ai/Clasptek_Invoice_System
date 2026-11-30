@@ -1782,7 +1782,13 @@ export async function registerMeetingParticipant({
   session?: any;
 }): Promise<{ canPublish: boolean; requiresConsent: boolean }> {
   const meetingRes = await getMeetingById(meetingId);
-  if (!meetingRes.data) return { canPublish: true, requiresConsent: false };
+  if (!meetingRes.data) {
+    throw new RecordingServiceError(
+      'PARTICIPANT_REGISTRATION_FAILED',
+      'Unable to load meeting record for authoritative participant registration.',
+      503
+    );
+  }
   const meeting = meetingRes.data;
 
   // Validate meeting access and tenant scope
@@ -1790,18 +1796,40 @@ export async function registerMeetingParticipant({
     throw new RecordingServiceError('FORBIDDEN', 'Cross-tenant participant registration forbidden.', 403);
   }
 
-  // Student authorization check: if meeting is COHORT_ONLY, student must be enrolled
+  // Phase 2B.6.53 (AUTH-1U): Authoritative Student identity & enrolment check.
+  // Schema evidence (migrations/20260906_phase1_to_phase4_cutover.sql:73-77, 181, 215-218):
+  // auth.users.id -> public.students.user_id -> public.students.id -> public.enrolments.student_id.
+  // Always resolve students.id from authoritative session.user.id + tenant_id; never trust participantId.
   if (session?.role === 'Student' && meeting.participantAccess === 'COHORT_ONLY' && meeting.cohortId) {
     const supabase = await createServerClient();
-    const studentId = session.user?.id || participantId;
+    const authUserId = session.user?.id;
+    const authTenantId = session.tenantId || meeting.tenantId;
+    if (!authUserId || !authTenantId) {
+      throw new RecordingServiceError('FORBIDDEN', 'Authoritative student identity could not be resolved.', 403);
+    }
+
+    const { data: studData } = await supabase
+      .from('students')
+      .select('id')
+      .eq('user_id', authUserId)
+      .eq('tenant_id', authTenantId)
+      .maybeSingle();
+
+    const resolvedStudentId = studData?.id;
+    if (!resolvedStudentId) {
+      throw new RecordingServiceError('FORBIDDEN', 'Student profile not found in this tenant.', 403);
+    }
+
     const { data: enrolment } = await supabase
       .from('enrolments')
       .select('id')
       .eq('cohort_id', meeting.cohortId)
-      .eq('student_id', studentId)
-      .eq('status', 'ACTIVE');
+      .eq('student_id', resolvedStudentId)
+      .eq('tenant_id', authTenantId)
+      .not('status', 'in', '("CANCELLED","WITHDRAWN")')
+      .maybeSingle();
 
-    if (!enrolment || (Array.isArray(enrolment) && enrolment.length === 0)) {
+    if (!enrolment) {
       throw new RecordingServiceError('FORBIDDEN', 'Student is not enrolled in this cohort.', 403);
     }
   }
@@ -1871,10 +1899,22 @@ export async function registerMeetingParticipant({
     metaUpdates.consent_audit_log = auditLog;
   }
 
-  await updateMeetingRecordingMetadata(meeting.id, meeting.recordingStatus || 'NOT_STARTED', metaUpdates, {
-    participantRegistration: true,
-    session,
-  });
+  const persistRes = await updateMeetingRecordingMetadata(
+    meeting.id,
+    meeting.recordingStatus || 'NOT_STARTED',
+    metaUpdates,
+    {
+      participantRegistration: true,
+      session,
+    }
+  );
+  if (!persistRes || persistRes.success !== true) {
+    throw new RecordingServiceError(
+      'PARTICIPANT_REGISTRATION_FAILED',
+      'Unable to persist authoritative participant registration.',
+      503
+    );
+  }
   return { canPublish, requiresConsent };
 }
 

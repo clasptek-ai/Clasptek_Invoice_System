@@ -1,20 +1,30 @@
 /**
  * app/api/meetings/guest/requests/route.ts — Clasptek Meetings LiveKit Only
  * Host endpoint to list guest requests for a meeting.
- * Enforces session authentication and tenant isolation.
+ *
+ * Security invariants (Phase 2B.4A.7 — R-14A / R-14B / R-14C):
+ * - Least-privilege host policy: Super Admin or assigned Facilitator ONLY
+ *   (Finance Manager, Finance Staff, Finance Viewer, Staff, Student are DENIED).
+ * - Uses shared authorizeMeetingGuestHost() so listing and decision enforce
+ *   identical meeting & cohort lead_facilitator_id authorization.
+ * - Fails closed when PostgreSQL read errors occur; strips token fields.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthoritativeSession } from '@/lib/auth/server';
+import { requireAuth } from '@/lib/auth/server';
 import { getMeetingById } from '@/lib/meetings/queries';
-import { listGuestRequestsForMeeting } from '@/lib/meetings/guest-requests';
+import {
+  authorizeMeetingGuestHost,
+  listGuestRequestsForMeeting,
+} from '@/lib/meetings/guest-requests';
 
 export async function GET(req: NextRequest) {
   try {
-    const session = await getAuthoritativeSession();
-    if (!session || !session.user) {
-      return NextResponse.json({ error: 'UNAUTHORIZED', message: 'Authentication required' }, { status: 401 });
-    }
+    const auth = await requireAuth(req, {
+      allowedRoles: ['Super Admin', 'Facilitator'],
+    });
+    if (auth.errorResponse) return auth.errorResponse;
+    const { session } = auth;
 
     const { searchParams } = new URL(req.url);
     const identifier = searchParams.get('publicId') || searchParams.get('meetingId');
@@ -24,6 +34,13 @@ export async function GET(req: NextRequest) {
     }
 
     const meetingRes = await getMeetingById(identifier);
+    if (meetingRes.error) {
+      return NextResponse.json(
+        { error: 'SERVICE_UNAVAILABLE', message: 'Unable to verify meeting record.' },
+        { status: 500 }
+      );
+    }
+
     if (!meetingRes.data) {
       return NextResponse.json({ error: 'MEETING_NOT_FOUND', message: 'Meeting not found' }, { status: 404 });
     }
@@ -35,10 +52,35 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'MEETING_NOT_FOUND', message: 'Meeting not found' }, { status: 404 });
     }
 
-    const requests = await listGuestRequestsForMeeting(meeting.publicId, session.tenantId);
+    // R-14A / R-14C: Shared least-privilege & cohort-consistent host authorization
+    const hostAuth = await authorizeMeetingGuestHost({
+      userId: session.user.id,
+      role: session.role,
+      tenantId: session.tenantId,
+      meeting,
+    });
 
-    // Sanitize output (do not expose internal requestToken to client)
-    const sanitized = requests.map((r) => ({
+    if (!hostAuth.authorized) {
+      const status = hostAuth.status === 'PERSISTENCE_ERROR' ? 500 : 403;
+      return NextResponse.json(
+        {
+          error: hostAuth.status === 'PERSISTENCE_ERROR' ? 'AUTHORIZATION_CHECK_FAILED' : 'FORBIDDEN',
+          message: hostAuth.error || 'You are not authorized to view guest requests for this meeting.',
+        },
+        { status }
+      );
+    }
+
+    const listRes = await listGuestRequestsForMeeting(meeting.publicId, session.tenantId);
+    if (!listRes.ok) {
+      return NextResponse.json(
+        { error: 'PERSISTENCE_ERROR', message: listRes.error },
+        { status: 500 }
+      );
+    }
+
+    // Sanitize output (never expose internal requestToken or LiveKit credentials)
+    const sanitized = listRes.requests.map((r) => ({
       id: r.id,
       meetingPublicId: r.meetingPublicId,
       guestName: r.guestName,
@@ -54,8 +96,10 @@ export async function GET(req: NextRequest) {
       success: true,
       requests: sanitized,
     });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Internal Server Error';
-    return NextResponse.json({ error: msg }, { status: 500 });
+  } catch {
+    return NextResponse.json(
+      { error: 'INTERNAL_ERROR', message: 'Unable to load meeting guest requests.' },
+      { status: 500 }
+    );
   }
 }

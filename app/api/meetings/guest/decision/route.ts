@@ -1,13 +1,23 @@
 /**
  * app/api/meetings/guest/decision/route.ts — Clasptek Meetings LiveKit Only
  * Host endpoint to admit (APPROVE), decline (REJECT), or remove (REVOKE) an external guest.
- * Enforces session authentication, tenant isolation, and generates short-lived LiveKit token on admission.
+ *
+ * Security invariants (Phase 2B.4A.7 — R-14A / R-14B / R-14C):
+ * - Enforces authoritative server-side session & tenant isolation.
+ * - Least-privilege host policy: Super Admin or assigned Facilitator ONLY
+ *   (Finance Manager, Finance Staff, Finance Viewer, Staff, Student are DENIED).
+ * - Shares exact cohort/facilitator assignment check with GET /api/meetings/guest/requests.
+ * - Propagates persistence/token failures cleanly with non-success HTTP status codes
+ *   without disclosing database internals or secret tokens.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
 import { getMeetingById } from '@/lib/meetings/queries';
-import { decideGuestRequest } from '@/lib/meetings/guest-requests';
+import {
+  authorizeMeetingGuestHost,
+  decideGuestRequest,
+} from '@/lib/meetings/guest-requests';
 
 export async function POST(req: NextRequest) {
   try {
@@ -18,7 +28,10 @@ export async function POST(req: NextRequest) {
 
     const tenantId = session.tenantId;
     if (!tenantId) {
-      return NextResponse.json({ error: 'FORBIDDEN', message: 'Authoritative tenant could not be resolved.' }, { status: 403 });
+      return NextResponse.json(
+        { error: 'FORBIDDEN', message: 'Authoritative tenant could not be resolved.' },
+        { status: 403 }
+      );
     }
 
     const body = await req.json().catch(() => ({}));
@@ -29,7 +42,10 @@ export async function POST(req: NextRequest) {
     }
 
     if (!['APPROVE', 'REJECT', 'REVOKE'].includes(decision)) {
-      return NextResponse.json({ error: 'Invalid decision. Allowed: APPROVE, REJECT, REVOKE' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Invalid decision. Allowed: APPROVE, REJECT, REVOKE' },
+        { status: 400 }
+      );
     }
 
     const identifier = publicId || meetingId;
@@ -38,6 +54,13 @@ export async function POST(req: NextRequest) {
     }
 
     const meetingRes = await getMeetingById(identifier);
+    if (meetingRes.error) {
+      return NextResponse.json(
+        { error: 'SERVICE_UNAVAILABLE', message: 'Unable to verify meeting record.' },
+        { status: 500 }
+      );
+    }
+
     if (!meetingRes.data) {
       return NextResponse.json({ error: 'MEETING_NOT_FOUND', message: 'Meeting not found' }, { status: 404 });
     }
@@ -49,75 +72,71 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'MEETING_NOT_FOUND', message: 'Meeting not found' }, { status: 404 });
     }
 
-    // Role check: Only Hosts/Facilitators/Admins can admit or decline guests
-    const allowedRoles = ['Super Admin', 'Finance Manager', 'Facilitator'];
-    if (!allowedRoles.includes(session.role)) {
+    // R-14A / R-14C: Shared least-privilege & cohort-consistent host authorization
+    const hostAuth = await authorizeMeetingGuestHost({
+      userId: session.user.id,
+      role: session.role,
+      tenantId,
+      meeting,
+    });
+
+    if (!hostAuth.authorized) {
+      const status = hostAuth.status === 'PERSISTENCE_ERROR' ? 500 : 403;
       return NextResponse.json(
-        { error: 'FORBIDDEN', message: 'Only meeting facilitators and administrators can admit guests.' },
-        { status: 403 }
+        {
+          error: hostAuth.status === 'PERSISTENCE_ERROR' ? 'AUTHORIZATION_CHECK_FAILED' : 'FORBIDDEN',
+          message: hostAuth.error || 'You are not authorized to manage guests for this meeting.',
+        },
+        { status }
       );
-    }
-
-    if (session.role === 'Facilitator') {
-      const { createServerClient } = await import('@/lib/supabase/server');
-      const supabase = await createServerClient();
-      const { data: pers } = await supabase
-        .from('personnel')
-        .select('id')
-        .eq('user_id', session.user.id)
-        .eq('tenant_id', tenantId)
-        .maybeSingle();
-
-      const persId = pers?.id;
-      if (!persId) {
-        return NextResponse.json(
-          { error: 'FORBIDDEN', message: 'No authoritative personnel profile found for this facilitator.' },
-          { status: 403 }
-        );
-      }
-
-      let isAssigned = Boolean(persId && meeting.facilitatorId === persId);
-      if (!isAssigned && meeting.cohortId) {
-        const { data: assignedCohort } = await supabase
-          .from('cohorts')
-          .select('id')
-          .eq('id', meeting.cohortId)
-          .eq('lead_facilitator_id', persId)
-          .eq('tenant_id', tenantId)
-          .maybeSingle();
-        if (assignedCohort) {
-          isAssigned = true;
-        }
-      }
-
-      if (!isAssigned) {
-        return NextResponse.json(
-          { error: 'FORBIDDEN', message: 'You are not authorized to manage guests for this meeting.' },
-          { status: 403 }
-        );
-      }
     }
 
     const result = await decideGuestRequest({
       requestId,
       decision,
       deciderUserId: session.user.id,
+      deciderRole: session.role,
       tenantId,
       meetingPublicId: meeting.publicId,
     });
 
     if (!result.success) {
-      return NextResponse.json({ error: result.error || 'Failed to update guest status' }, { status: 400 });
+      const httpStatus =
+        result.status === 'FORBIDDEN' || result.status === 'GUEST_ACCESS_DISABLED'
+          ? 403
+          : result.status === 'NOT_FOUND'
+            ? 404
+            : result.status === 'INVALID_TRANSITION' || result.status === 'CONFLICT'
+              ? 409
+              : result.status === 'PERSISTENCE_ERROR' || result.status === 'TOKEN_ERROR'
+                ? 500
+                : 400;
+
+      return NextResponse.json(
+        {
+          error: result.status,
+          message: result.error || 'Failed to update guest status.',
+        },
+        { status: httpStatus }
+      );
     }
+
+    const message =
+      result.status === 'REVOKED'
+        ? 'Guest access has been revoked in Clasptek and future token delivery is blocked. If the guest already joined LiveKit, active room disconnect is not performed automatically.'
+        : `Guest request has been ${result.status.toLowerCase()}.`;
 
     return NextResponse.json({
       success: true,
       requestId,
       status: result.status,
-      message: `Guest request has been ${result.status.toLowerCase()}.`,
+      ...(result.revocationScope ? { revocationScope: result.revocationScope } : {}),
+      message,
     });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Internal Server Error';
-    return NextResponse.json({ error: msg }, { status: 500 });
+  } catch {
+    return NextResponse.json(
+      { error: 'INTERNAL_ERROR', message: 'Unable to process guest admission decision.' },
+      { status: 500 }
+    );
   }
 }

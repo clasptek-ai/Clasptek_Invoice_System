@@ -14,20 +14,16 @@
 
 import { createServerClient, createSupabaseServiceClient } from '@/lib/supabase/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { isValidGoogleMeetUrl } from '@/lib/meetings/google-meet-url';
 import type { Meeting, MeetingStatus, RecordingStatus, RecordingMetadata } from '@/types/meetings';
 
 function isGoogleMeetUrl(url: unknown): boolean {
-  if (typeof url !== 'string' || !url.trim()) return false;
-  try {
-    const parsed = new URL(url.trim());
-    return (
-      parsed.protocol === 'https:' &&
-      parsed.hostname === 'meet.google.com' &&
-      /^\/[a-z0-9\-]+$/i.test(parsed.pathname)
-    );
-  } catch {
-    return false;
-  }
+  return isValidGoogleMeetUrl(url);
+}
+
+function isStudentAccountActive(status: unknown): boolean {
+  if (status === undefined || status === null) return true;
+  return String(status).trim().toUpperCase() === 'ACTIVE';
 }
 
 export function mapDbRowToMeeting(r: Record<string, unknown>): Meeting {
@@ -92,6 +88,118 @@ export function mapDbRowToMeeting(r: Record<string, unknown>): Meeting {
   };
 }
 
+export interface FacilitatorMeetingAuthResult {
+  authorized: boolean;
+  personnelId?: string;
+  assignmentSource?: 'DIRECT' | 'COHORT_LEAD' | 'TRAINING_SESSION';
+  reason?: 'NO_PERSONNEL_PROFILE' | 'INACTIVE_PERSONNEL' | 'NOT_ASSIGNED';
+  message?: string;
+}
+
+// Phase 2B.6.43 (AUTH-1K — DEC-41-02 & DEC-41-04):
+// Unified server-side Facilitator meeting authorization helper.
+// Enforces active employment_status === 'active' and the three approved assignment sources:
+// 1. meetings.facilitator_id
+// 2. cohorts.lead_facilitator_id
+// 3. training_sessions.facilitator_id
+// Never queries students, enquiries, or meeting_participants (DEC-2 preserved).
+export async function verifyFacilitatorMeetingAccess(
+  supabase: Awaited<ReturnType<typeof createServerClient>>,
+  session: { user: { id: string }; tenantId: string },
+  meeting: Pick<Meeting, 'facilitatorId' | 'cohortId' | 'trainingSessionId' | 'tenantId'>
+): Promise<FacilitatorMeetingAuthResult> {
+  if (!session.tenantId || meeting.tenantId !== session.tenantId) {
+    return {
+      authorized: false,
+      reason: 'NOT_ASSIGNED',
+      message: 'Meeting does not belong to the authenticated tenant.',
+    };
+  }
+
+  const { data: persData } = await supabase
+    .from('personnel')
+    .select('id, employment_status')
+    .eq('user_id', session.user.id)
+    .eq('tenant_id', session.tenantId)
+    .maybeSingle();
+
+  const persId = persData?.id as string | undefined;
+  if (!persId) {
+    return {
+      authorized: false,
+      reason: 'NO_PERSONNEL_PROFILE',
+      message: 'No authoritative personnel profile found for this facilitator.',
+    };
+  }
+
+  // DEC-41-02: Deactivated, suspended, terminated, or non-active Facilitators cannot start or join meetings.
+  const status = String((persData as { employment_status?: unknown }).employment_status || '').toLowerCase();
+  if (status !== 'active') {
+    return {
+      authorized: false,
+      personnelId: persId,
+      reason: 'INACTIVE_PERSONNEL',
+      message: 'Your personnel account is not active and cannot access or start meetings.',
+    };
+  }
+
+  // Source 1: Direct meeting assignment (meetings.facilitator_id)
+  if (meeting.facilitatorId && meeting.facilitatorId === persId) {
+    return { authorized: true, personnelId: persId, assignmentSource: 'DIRECT' };
+  }
+
+  // Source 2: Cohort-lead assignment (cohorts.lead_facilitator_id)
+  if (meeting.cohortId) {
+    const { data: assignedCohort } = await supabase
+      .from('cohorts')
+      .select('id')
+      .eq('id', meeting.cohortId)
+      .eq('lead_facilitator_id', persId)
+      .eq('tenant_id', session.tenantId)
+      .maybeSingle();
+
+    if (assignedCohort) {
+      return { authorized: true, personnelId: persId, assignmentSource: 'COHORT_LEAD' };
+    }
+  }
+
+  // Source 3: Training-session assignment (training_sessions.facilitator_id)
+  if (meeting.trainingSessionId) {
+    const { data: assignedSession } = await supabase
+      .from('training_sessions')
+      .select('id')
+      .eq('id', meeting.trainingSessionId)
+      .eq('facilitator_id', persId)
+      .eq('tenant_id', session.tenantId)
+      .maybeSingle();
+
+    if (assignedSession) {
+      return { authorized: true, personnelId: persId, assignmentSource: 'TRAINING_SESSION' };
+    }
+  }
+
+  if (meeting.cohortId) {
+    const { data: cohortSessions } = await supabase
+      .from('training_sessions')
+      .select('id')
+      .eq('cohort_id', meeting.cohortId)
+      .eq('facilitator_id', persId)
+      .eq('tenant_id', session.tenantId)
+      .limit(1);
+
+    if (Array.isArray(cohortSessions) && cohortSessions.length > 0) {
+      return { authorized: true, personnelId: persId, assignmentSource: 'TRAINING_SESSION' };
+    }
+  }
+
+  return {
+    authorized: false,
+    personnelId: persId,
+    reason: 'NOT_ASSIGNED',
+    message: 'You are not assigned as a facilitator to this meeting, its cohort, or its training session.',
+  };
+}
+
 export async function getMeetings(filters?: {
   subTab?: string;
   search?: string;
@@ -113,46 +221,69 @@ export async function getMeetings(filters?: {
       .is('deleted_at', null)
       .order('scheduled_start', { ascending: false });
 
-    // Role-based scoping
+    // Role-based scoping (Phase 2B.6.43 — DEC-41-02 & DEC-41-04)
+    let facilitatorPersId: string | null = null;
+    let facilitatorCohortIds: string[] = [];
+    const facilitatorSessionIds: string[] = [];
+    let studentEnrolledCohortIds: string[] = [];
+
     if (session.role === 'Facilitator') {
-      // Authoritative personnel lookup
+      // Authoritative personnel lookup including employment_status (DEC-41-02)
       const { data: persData } = await supabase
         .from('personnel')
-        .select('id')
+        .select('id, employment_status')
         .eq('user_id', session.user.id)
         .eq('tenant_id', tenantId)
         .maybeSingle();
 
-      const persId = persData?.id;
-      if (!persId) {
+      const persId = persData?.id as string | undefined;
+      const empStatus = String((persData as { employment_status?: unknown } | null)?.employment_status || '').toLowerCase();
+      if (!persId || empStatus !== 'active') {
         return { data: [], error: null };
       }
 
-      // Check lead facilitator cohort assignments
-      const { data: myCohorts } = await supabase
-        .from('cohorts')
-        .select('id')
-        .eq('lead_facilitator_id', persId)
-        .eq('tenant_id', tenantId);
+      facilitatorPersId = persId;
 
-      const assignedCohortIds = (myCohorts || []).map((c) => c.id);
+      const [{ data: myCohorts }, { data: mySessions }] = await Promise.all([
+        supabase
+          .from('cohorts')
+          .select('id')
+          .eq('lead_facilitator_id', persId)
+          .eq('tenant_id', tenantId),
+        supabase
+          .from('training_sessions')
+          .select('id, cohort_id')
+          .eq('facilitator_id', persId)
+          .eq('tenant_id', tenantId),
+      ]);
 
-      if (assignedCohortIds.length > 0) {
-        query = query.or(`facilitator_id.eq.${persId},cohort_id.in.(${assignedCohortIds.join(',')})`);
-      } else {
-        query = query.eq('facilitator_id', persId);
+      const cohortIdSet = new Set<string>((myCohorts || []).map((c) => c.id));
+      for (const s of mySessions || []) {
+        if (s.id) facilitatorSessionIds.push(s.id);
+        if (s.cohort_id) cohortIdSet.add(s.cohort_id);
       }
+      facilitatorCohortIds = Array.from(cohortIdSet);
+
+      const orParts = [`facilitator_id.eq.${persId}`];
+      if (facilitatorCohortIds.length > 0) {
+        orParts.push(`cohort_id.in.(${facilitatorCohortIds.join(',')})`);
+      }
+      if (facilitatorSessionIds.length > 0) {
+        orParts.push(`training_session_id.in.(${facilitatorSessionIds.join(',')})`);
+      }
+      query = query.or(orParts.join(','));
     } else if (session.role === 'Student') {
-      // Authoritative student lookup
+      // Authoritative student lookup (Phase 2B.6.66 / AUTH-27 / F-65-01: enforce active student status)
       const { data: studData } = await supabase
         .from('students')
-        .select('id')
+        .select('id, status')
         .eq('user_id', session.user.id)
         .eq('tenant_id', tenantId)
         .maybeSingle();
 
       const studentId = studData?.id;
-      if (!studentId) {
+      const studentStatus = (studData as { status?: unknown } | null)?.status;
+      if (!studentId || !isStudentAccountActive(studentStatus)) {
         return { data: [], error: null };
       }
 
@@ -164,13 +295,15 @@ export async function getMeetings(filters?: {
         .eq('tenant_id', tenantId)
         .not('status', 'in', '("CANCELLED","WITHDRAWN")');
 
-      const enrolledCohortIds = Array.from(new Set((myEnrolments || []).map((e) => e.cohort_id).filter(Boolean)));
-      if (enrolledCohortIds.length === 0) {
-        return { data: [], error: null };
+      studentEnrolledCohortIds = Array.from(new Set((myEnrolments || []).map((e) => e.cohort_id).filter(Boolean)));
+      if (studentEnrolledCohortIds.length > 0) {
+        query = query.or(
+          `participant_access.eq.ALL_STUDENTS,cohort_id.in.(${studentEnrolledCohortIds.join(',')})`
+        );
+      } else {
+        query = query.eq('participant_access', 'ALL_STUDENTS');
       }
-
-      query = query.in('cohort_id', enrolledCohortIds);
-    } else if (['Staff', 'Finance Staff', 'Finance Viewer'].includes(session.role)) {
+    } else if (!['Super Admin', 'Finance Manager'].includes(session.role)) {
       return { data: [], error: null };
     }
 
@@ -182,37 +315,40 @@ export async function getMeetings(filters?: {
     let all: Meeting[] = (rows || []).map(mapDbRowToMeeting);
 
     if (session.role === 'Facilitator') {
-      const { data: persData } = await supabase
-        .from('personnel')
-        .select('id')
-        .eq('user_id', session.user.id)
-        .eq('tenant_id', tenantId)
-        .maybeSingle();
-
-      const persId = persData?.id;
-      if (!persId) {
+      if (!facilitatorPersId) {
         return { data: [], error: null };
       }
 
-      const { data: myCohorts } = await supabase
-        .from('cohorts')
-        .select('id')
-        .eq('lead_facilitator_id', persId)
-        .eq('tenant_id', tenantId);
-
-      const assignedCohortIds = (myCohorts || []).map((c) => c.id);
-
       all = all.filter(
         (m) =>
-          m.facilitatorId === persId ||
-          (m.cohortId && assignedCohortIds.includes(m.cohortId))
+          m.facilitatorId === facilitatorPersId ||
+          (m.cohortId && facilitatorCohortIds.includes(m.cohortId)) ||
+          (m.trainingSessionId && facilitatorSessionIds.includes(m.trainingSessionId))
+      );
+    } else if (session.role === 'Student') {
+      all = all.filter(
+        (m) =>
+          m.tenantId === tenantId &&
+          (m.participantAccess === 'ALL_STUDENTS' ||
+            (Boolean(m.cohortId) && studentEnrolledCohortIds.includes(m.cohortId as string)))
       );
     }
 
-    // Metadata joins: Cohorts, Personnel, Programmes
+    // Metadata joins: Scope personnel lookup for Facilitators strictly to facilitators present on their authorized meetings (Scope C1)
+    const visibleFacilitatorIds = Array.from(
+      new Set(all.map((m) => m.facilitatorId).filter((id): id is string => Boolean(id)))
+    );
     const [cohortsRes, personnelRes, progRes] = await Promise.all([
       supabase.from('cohorts').select('id, name, programme_id, metadata').eq('tenant_id', tenantId),
-      supabase.from('personnel').select('id, full_name, first_name, last_name').eq('tenant_id', tenantId),
+      session.role === 'Facilitator'
+        ? visibleFacilitatorIds.length > 0
+          ? supabase
+              .from('personnel')
+              .select('id, full_name, first_name, last_name')
+              .eq('tenant_id', tenantId)
+              .in('id', visibleFacilitatorIds)
+          : Promise.resolve({ data: [] })
+        : supabase.from('personnel').select('id, full_name, first_name, last_name').eq('tenant_id', tenantId),
       supabase.from('programmes').select('id, name').eq('tenant_id', tenantId),
     ]);
 
@@ -322,60 +458,46 @@ export async function getMeetingById(idOrPublicId: string): Promise<{
 
     const meeting = mapDbRowToMeeting(row);
 
-    // Authorization checks based on authoritative role
+    // Authorization checks based on authoritative role (Phase 2B.6.43 — DEC-41-02 & DEC-41-04)
     if (session.role === 'Facilitator') {
-      const { data: persData } = await supabase
-        .from('personnel')
-        .select('id')
-        .eq('user_id', session.user.id)
-        .eq('tenant_id', tenantId)
-        .maybeSingle();
-
-      const persId = persData?.id;
-      if (!persId) {
+      const facAuth = await verifyFacilitatorMeetingAccess(supabase, session, meeting);
+      if (!facAuth.authorized) {
         return { data: null, error: 'Meeting not found' };
-      }
-
-      if (meeting.facilitatorId !== persId) {
-        let isCohortLead = false;
-        if (meeting.cohortId) {
-          const { data: cohortRow } = await supabase
-            .from('cohorts')
-            .select('id')
-            .eq('id', meeting.cohortId)
-            .eq('lead_facilitator_id', persId)
-            .eq('tenant_id', tenantId)
-            .maybeSingle();
-          if (cohortRow) isCohortLead = true;
-        }
-        if (!isCohortLead) {
-          return { data: null, error: 'Meeting not found' };
-        }
       }
     } else if (session.role === 'Student') {
       const { data: studData } = await supabase
         .from('students')
-        .select('id')
+        .select('id, status')
         .eq('user_id', session.user.id)
         .eq('tenant_id', tenantId)
         .maybeSingle();
 
       const studentId = studData?.id;
-      if (!studentId || !meeting.cohortId) {
+      const studentStatus = (studData as { status?: unknown } | null)?.status;
+      if (!studentId || !isStudentAccountActive(studentStatus)) {
         return { data: null, error: 'Meeting not found' };
       }
 
-      const { data: enrolment } = await supabase
-        .from('enrolments')
-        .select('id')
-        .eq('cohort_id', meeting.cohortId)
-        .eq('student_id', studentId)
-        .eq('tenant_id', tenantId)
-        .not('status', 'in', '("CANCELLED","WITHDRAWN")')
-        .maybeSingle();
+      // Phase 2B.6.66 (AUTH-27 / F-65-01): Eligible active tenant Students may access
+      // ALL_STUDENTS meetings without cohort enrolment; COHORT_ONLY and non-ALL_STUDENTS
+      // scopes retain strict active cohort-enrolment enforcement.
+      if (meeting.participantAccess !== 'ALL_STUDENTS') {
+        if (!meeting.cohortId) {
+          return { data: null, error: 'Meeting not found' };
+        }
 
-      if (!enrolment) {
-        return { data: null, error: 'Meeting not found' };
+        const { data: enrolment } = await supabase
+          .from('enrolments')
+          .select('id')
+          .eq('cohort_id', meeting.cohortId)
+          .eq('student_id', studentId)
+          .eq('tenant_id', tenantId)
+          .not('status', 'in', '("CANCELLED","WITHDRAWN")')
+          .maybeSingle();
+
+        if (!enrolment) {
+          return { data: null, error: 'Meeting not found' };
+        }
       }
     } else if (!['Super Admin', 'Finance Manager'].includes(session.role)) {
       return { data: null, error: 'Meeting not found' };
@@ -396,8 +518,8 @@ export async function saveMeetingRecord(
   if (!session) {
     session = await getAuthoritativeSession().catch(() => null);
   }
-  if (!session || !session.user || !['Super Admin', 'Finance Manager', 'Facilitator'].includes(session.role)) {
-    throw new Error('FORBIDDEN: Only administrators and authorized facilitators may save or schedule meetings.');
+  if (!session || !session.user || !['Super Admin', 'Finance Manager'].includes(session.role)) {
+    throw new Error('FORBIDDEN: Only administrators may create or modify meeting records.');
   }
 
   const supabase = await createServerClient();
@@ -533,11 +655,11 @@ export const upsertMeeting = saveMeetingRecord;
 export async function updateMeetingStatus(
   meetingId: string,
   status: MeetingStatus
-): Promise<{ success: boolean; error: string | null }> {
+): Promise<{ success: boolean; error: string | null; alreadyLive?: boolean; code?: string }> {
   try {
     const session = await getAuthoritativeSession();
     if (!session || !session.user) {
-      return { success: false, error: 'Unauthorized' };
+      return { success: false, error: 'Unauthorized', code: 'UNAUTHORIZED' };
     }
 
     // Use the authenticated (RLS-scoped) client for all reads and auth checks.
@@ -546,37 +668,53 @@ export async function updateMeetingStatus(
 
     const meetingRes = await getMeetingById(meetingId);
     if (!meetingRes.data) {
-      return { success: false, error: 'Meeting not found' };
+      return { success: false, error: 'Meeting not found', code: 'MEETING_NOT_FOUND' };
     }
 
     const meeting = meetingRes.data;
 
     // Authoritative tenant isolation: meeting must belong to the session's tenant.
     if (meeting.tenantId !== tenantId) {
-      return { success: false, error: 'Meeting not found' };
+      return { success: false, error: 'Meeting not found', code: 'MEETING_NOT_FOUND' };
     }
 
-    // Authorization: Admin or assigned Facilitator.
-    // Facilitator identity resolved: auth.uid() → personnel.user_id → personnel.id
+    // Authorization: Admin or assigned Facilitator (DEC-41-02, DEC-41-03, DEC-41-04).
     if (session.role === 'Facilitator') {
-      const { data: persData } = await authClient
-        .from('personnel')
-        .select('id')
-        .eq('user_id', session.user.id)
-        .eq('tenant_id', tenantId)
-        .maybeSingle();
-
-      if (!persData?.id || meeting.facilitatorId !== persData.id) {
-        return { success: false, error: 'Forbidden: You are not authorized to update this meeting.' };
+      if (status === 'CANCELLED') {
+        return {
+          success: false,
+          error: 'Forbidden: Facilitators are not authorized to cancel meetings.',
+          code: 'FORBIDDEN',
+        };
+      }
+      const facAuth = await verifyFacilitatorMeetingAccess(authClient, session, meeting);
+      if (!facAuth.authorized) {
+        return {
+          success: false,
+          error: facAuth.message || 'Forbidden: You are not authorized to update this meeting.',
+          code: facAuth.reason || 'FORBIDDEN',
+        };
       }
     } else if (!['Super Admin', 'Finance Manager'].includes(session.role)) {
-      return { success: false, error: 'Forbidden: Insufficient permissions.' };
+      return { success: false, error: 'Forbidden: Insufficient permissions.', code: 'FORBIDDEN' };
     }
 
-    // Server-side lifecycle state-transition enforcement.
-    // Prevents arbitrary status jumps (e.g. SCHEDULED → COMPLETED directly).
+    // Server-side lifecycle state-transition enforcement (DEC-41-05 & DEC-41-06).
     const canonicalStatus = status;
     const currentStatus = meeting.status;
+
+    // DEC-41-06: Starting an already-LIVE meeting is idempotent (no duplicate session / no actual_start overwrite).
+    if (canonicalStatus === 'LIVE' && currentStatus === 'LIVE') {
+      return { success: true, alreadyLive: true, error: null };
+    }
+
+    if (currentStatus === 'COMPLETED' || currentStatus === 'CANCELLED') {
+      return {
+        success: false,
+        code: currentStatus === 'COMPLETED' ? 'MEETING_ENDED' : 'MEETING_CANCELLED',
+        error: `Cannot transition meeting from ${currentStatus} to ${canonicalStatus}.`,
+      };
+    }
 
     const allowedTransitions: Record<string, MeetingStatus[]> = {
       SCHEDULED: ['LIVE', 'CANCELLED'],
@@ -589,6 +727,7 @@ export async function updateMeetingStatus(
     if (!allowed.includes(canonicalStatus)) {
       return {
         success: false,
+        code: 'INVALID_TRANSITION',
         error: `Invalid lifecycle transition: ${currentStatus} → ${canonicalStatus}. Allowed: ${allowed.join(', ') || 'none'}.`,
       };
     }
@@ -596,9 +735,8 @@ export async function updateMeetingStatus(
     const now = new Date().toISOString();
 
     // DEFENCE-IN-DEPTH: Use the privileged service client for the final UPDATE,
-    // which now passes RLS because the service key bypasses it.
-    // The UPDATE is strictly scoped to lifecycle fields only — no ownership,
-    // scheduling, configuration, or tenant fields may be modified here.
+    // scoped strictly to lifecycle fields, meeting.id, tenant_id, AND expected current status
+    // so concurrent SCHEDULED -> LIVE transitions are conditional & idempotent.
     const privilegedUpdates: Record<string, unknown> = {
       status: canonicalStatus,
       updated_at: now,
@@ -610,24 +748,44 @@ export async function updateMeetingStatus(
       privilegedUpdates.actual_end = now;
     }
 
-    // The privileged service client is used ONLY here, after all authorization
-    // checks above have passed. It is scoped by both meeting.id AND tenant_id
-    // to prevent cross-tenant privilege escalation.
     const serviceClient = createSupabaseServiceClient();
-    const { error } = await serviceClient
+    const { data: updatedRows, error } = await serviceClient
       .from('meetings')
       .update(privilegedUpdates)
       .eq('id', meeting.id)
-      .eq('tenant_id', tenantId);
+      .eq('tenant_id', tenantId)
+      .eq('status', currentStatus)
+      .select('id, status');
 
     if (error) {
-      return { success: false, error: error.message };
+      return { success: false, error: error.message, code: 'UPDATE_FAILED' };
     }
 
-    return { success: true, error: null };
+    // Concurrent transition check: if 0 rows matched currentStatus during SCHEDULED -> LIVE,
+    // re-read current status to handle simultaneous start idempotently.
+    if (Array.isArray(updatedRows) && updatedRows.length === 0) {
+      const { data: latest } = await serviceClient
+        .from('meetings')
+        .select('status')
+        .eq('id', meeting.id)
+        .eq('tenant_id', tenantId)
+        .maybeSingle();
+
+      if (canonicalStatus === 'LIVE' && latest?.status === 'LIVE') {
+        return { success: true, alreadyLive: true, error: null };
+      }
+
+      return {
+        success: false,
+        code: 'CONCURRENT_STATE_CHANGE',
+        error: `Meeting state changed concurrently (current status: ${latest?.status || 'unknown'}).`,
+      };
+    }
+
+    return { success: true, alreadyLive: false, error: null };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Failed to update meeting status';
-    return { success: false, error: msg };
+    return { success: false, error: msg, code: 'INTERNAL_ERROR' };
   }
 }
 

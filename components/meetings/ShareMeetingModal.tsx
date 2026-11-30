@@ -9,6 +9,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { isValidGoogleMeetUrl } from '@/lib/meetings/google-meet-url';
 import type { Meeting } from '@/types/meetings';
 
 interface ShareMeetingModalProps {
@@ -17,17 +18,7 @@ interface ShareMeetingModalProps {
 }
 
 function isValidGoogleMeetShareUrl(url: string | null | undefined): boolean {
-  if (!url || typeof url !== 'string') return false;
-  try {
-    const u = new URL(url.trim());
-    return (
-      u.protocol === 'https:' &&
-      u.hostname === 'meet.google.com' &&
-      /^\/[a-z0-9\-]+$/i.test(u.pathname)
-    );
-  } catch {
-    return false;
-  }
+  return isValidGoogleMeetUrl(url);
 }
 
 export function ShareMeetingModal({ meeting, onClose }: ShareMeetingModalProps) {
@@ -37,6 +28,57 @@ export function ShareMeetingModal({ meeting, onClose }: ShareMeetingModalProps) 
   const [whatsAppPhone, setWhatsAppPhone] = useState<string>('');
   const [isSendingEmail, setIsSendingEmail] = useState<boolean>(false);
   const [emailFeedback, setEmailFeedback] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+
+  const isGoogleMeet = Boolean(
+    meeting && (meeting.sfuProvider === 'google_meet' || (meeting.sfuProvider as string) === 'GOOGLE_MEET')
+  );
+  const hasValidMeetUrl = Boolean(meeting && isGoogleMeet && isValidGoogleMeetShareUrl(meeting.providerRoomUrl));
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://app.clasptek.org';
+  const meetingUrl = !meeting
+    ? ''
+    : isGoogleMeet
+      ? (hasValidMeetUrl ? meeting.providerRoomUrl! : '')
+      : `${origin}/meet/${meeting.publicId}`;
+
+  // Formatted date and time
+  const startDate = meeting?.scheduledStart ? new Date(meeting.scheduledStart) : new Date();
+  const endDate = meeting?.scheduledEnd ? new Date(meeting.scheduledEnd) : new Date();
+  const dateStr = startDate.toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+  const timeStr = `${startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} – ${endDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+
+  const defaultInvitationText = !meeting
+    ? ''
+    : isGoogleMeet
+      ? (hasValidMeetUrl
+          ? `🎓 Clasptek Online Classroom Invitation\n` +
+            `Meeting: ${meeting.title}\n` +
+            `Facilitator: ${meeting.facilitatorName || 'Course Facilitator'}\n` +
+            `Platform: Google Meet\n` +
+            `Date: ${dateStr}\n` +
+            `Time: ${timeStr}\n\n` +
+            `Join via Google Meet:\n` +
+            `${meetingUrl}`
+          : `Meeting: ${meeting.title}\n` +
+            `Platform: Google Meet\n` +
+            `Date: ${dateStr}\n` +
+            `Time: ${timeStr}\n\n` +
+            `Notice: No valid Google Meet link is available for this meeting. Please contact your administrator.`)
+      : `🎓 Clasptek Online Classroom Invitation\n` +
+        `Meeting: ${meeting.title}\n` +
+        `Facilitator: ${meeting.facilitatorName || 'Course Facilitator'}\n` +
+        `Platform: Clasptek Live Meeting (LiveKit)\n` +
+        `Date: ${dateStr}\n` +
+        `Time: ${timeStr}\n\n` +
+        `Join via Clasptek LiveKit Classroom:\n` +
+        `${meetingUrl}`;
+
+  // DEC-63-03: Declare all hooks unconditionally before the early `if (!meeting) return null;` guard.
+  const [invitationMessage, setInvitationMessage] = useState<string>(defaultInvitationText);
 
   // Close on Escape key
   useEffect(() => {
@@ -49,44 +91,6 @@ export function ShareMeetingModal({ meeting, onClose }: ShareMeetingModalProps) 
   }, [meeting, onClose]);
 
   if (!meeting) return null;
-
-  const isGoogleMeet = meeting.sfuProvider === 'google_meet' || (meeting.sfuProvider as string) === 'GOOGLE_MEET';
-  const hasValidMeetUrl = isGoogleMeet && isValidGoogleMeetShareUrl(meeting.providerRoomUrl);
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://app.clasptek.org';
-  const meetingUrl = isGoogleMeet
-    ? (hasValidMeetUrl ? meeting.providerRoomUrl!.trim() : '')
-    : `${origin}/meet/${meeting.publicId}`;
-
-  // Formatted date and time
-  const startDate = meeting.scheduledStart ? new Date(meeting.scheduledStart) : new Date();
-  const endDate = meeting.scheduledEnd ? new Date(meeting.scheduledEnd) : new Date();
-  const dateStr = startDate.toLocaleDateString('en-GB', {
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  });
-  const timeStr = `${startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} – ${endDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-
-  const defaultInvitationText = isGoogleMeet
-    ? `🎓 Clasptek Online Classroom Invitation\n` +
-      `Meeting: ${meeting.title}\n` +
-      `Facilitator: ${meeting.facilitatorName || 'Course Facilitator'}\n` +
-      `Platform: Google Meet\n` +
-      `Date: ${dateStr}\n` +
-      `Time: ${timeStr}\n\n` +
-      `Join via Google Meet:\n` +
-      `${meetingUrl}`
-    : `🎓 Clasptek Online Classroom Invitation\n` +
-      `Meeting: ${meeting.title}\n` +
-      `Facilitator: ${meeting.facilitatorName || 'Course Facilitator'}\n` +
-      `Platform: Clasptek Live Meeting (LiveKit)\n` +
-      `Date: ${dateStr}\n` +
-      `Time: ${timeStr}\n\n` +
-      `Join via Clasptek LiveKit Classroom:\n` +
-      `${meetingUrl}`;
-
-  const [invitationMessage, setInvitationMessage] = useState<string>(defaultInvitationText);
 
   const handleCopyLink = async () => {
     try {

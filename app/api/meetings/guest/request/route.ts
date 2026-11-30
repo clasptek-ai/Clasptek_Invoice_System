@@ -1,20 +1,41 @@
 /**
  * app/api/meetings/guest/request/route.ts — Clasptek Meetings Guest Entry
- * Public endpoint for external guests to request entry into a meeting.
+ * Public endpoint for external guests to request entry into a LiveKit meeting.
  * Puts guest into PENDING status in the waiting room ledger.
  *
- * Security Invariants:
- * - Does not require a staff/student session (resolves meeting safely via service client).
- * - Strict syntax validation against PostgREST filter injection.
- * - Both LiveKit and Google Meet meetings require host admission (ZERO immediate URL disclosure).
- * - Enforces meeting lifecycle (rejects cancelled, completed, or deleted meetings).
+ * Security Invariants (Finding V-03 + R-18/R-19 + DEC-63-01):
+ * - Rate-limited per client IP (10 requests/min).
+ * - Does not require a staff/student session (resolves meeting via parameterized service-client lookup).
+ * - Strict syntax validation against PostgREST filter injection before any DB lookup.
+ * - Rejects cancelled, completed, deleted, or Google Meet meetings (DEC-63-01: Google Meet manages its own lobby).
+ * - Fails closed with 500 PERSISTENCE_ERROR if durable PostgreSQL insert is not confirmed.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { createSupabaseServiceClient } from '@/lib/supabase/server';
 import { createGuestRequest } from '@/lib/meetings/guest-requests';
+import { checkRateLimit, getClientIp } from '@/lib/utils/rate-limit';
+import { apiErrorResponse } from '@/lib/utils/api-error';
+
+const UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const PUBLIC_ID_REGEX = /^[a-zA-Z0-9_-]{3,128}$/;
 
 export async function POST(req: NextRequest) {
+  const ip = getClientIp(req);
+  const rate = checkRateLimit(`guest_request:${ip}`, 10, 60_000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      {
+        error: 'RATE_LIMITED',
+        message: 'Too many meeting join requests. Please wait before trying again.',
+      },
+      {
+        status: 429,
+        headers: { 'Retry-After': String(rate.retryAfterSeconds) },
+      }
+    );
+  }
+
   try {
     const body = await req.json().catch(() => ({}));
     const { publicId, meetingId, guestName, guestEmail, guestOrganization } = body;
@@ -25,11 +46,15 @@ export async function POST(req: NextRequest) {
     }
 
     const cleanId = String(identifier).trim();
-    const isUuid = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(cleanId);
-    const isPublicFormat = /^[a-zA-Z0-9_-]{3,128}$/.test(cleanId);
+    const isUuid = UUID_REGEX.test(cleanId);
+    const isPublicFormat = PUBLIC_ID_REGEX.test(cleanId);
 
+    // Finding V-03: Strict syntax validation prevents PostgREST filter injection
     if (!isPublicFormat && !isUuid) {
-      return NextResponse.json({ error: 'MEETING_NOT_FOUND', message: 'Invalid meeting identifier' }, { status: 404 });
+      return NextResponse.json(
+        { error: 'MEETING_NOT_FOUND', message: 'Invalid meeting identifier' },
+        { status: 404 }
+      );
     }
 
     if (!guestName || !String(guestName).trim()) {
@@ -40,79 +65,99 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'A valid email address is required.' }, { status: 400 });
     }
 
-    // Resolve meeting safely without requiring an authenticated user session (Finding V-03)
-    let meeting: any = null;
+    // Finding V-03 & F-75-01: Resolve authoritative meeting safely without trusting client access mode or tenant
+    const supabase = createSupabaseServiceClient();
+    let meeting: {
+      id: string;
+      public_id: string;
+      tenant_id: string;
+      title?: string | null;
+      status?: string | null;
+      provider?: string | null;
+      sfu_provider?: string | null;
+      participant_access?: string | null;
+      deleted_at?: string | null;
+    } | null = null;
 
-    if ((globalThis as any).__MOCK_MEETINGS_DB__) {
-      const mockDb = (globalThis as any).__MOCK_MEETINGS_DB__;
-      let m = mockDb.get(cleanId);
-      if (!m) {
-        for (const val of mockDb.values()) {
-          if (val.id === cleanId || val.publicId === cleanId) {
-            m = val;
-            break;
-          }
-        }
-      }
-      if (m && !m.deletedAt) {
-        meeting = {
-          id: m.id,
-          public_id: m.publicId,
-          tenant_id: m.tenantId,
-          title: m.title,
-          status: m.status,
-          provider: m.sfuProvider || 'livekit',
-          provider_room_url: m.providerRoomUrl,
-          deleted_at: m.deletedAt || null,
-        };
-      }
+    // Parameterized lookup by public_id (never interpolated into .or())
+    const { data: byPublic, error: publicErr } = await supabase
+      .from('meetings')
+      .select('id, public_id, tenant_id, title, status, provider, participant_access, deleted_at')
+      .eq('public_id', cleanId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (publicErr) {
+      return apiErrorResponse(publicErr, 500, 'Unable to verify meeting record.');
     }
 
-    if (!meeting) {
-      const supabase = createSupabaseServiceClient();
-
-      // Parameterized lookup by public_id
-      const { data: byPublic } = await supabase
+    if (byPublic) {
+      meeting = byPublic;
+    } else if (isUuid) {
+      const { data: byId, error: idErr } = await supabase
         .from('meetings')
-        .select('id, public_id, tenant_id, title, status, provider, provider_room_url, deleted_at')
-        .eq('public_id', cleanId)
+        .select('id, public_id, tenant_id, title, status, provider, participant_access, deleted_at')
+        .eq('id', cleanId)
         .is('deleted_at', null)
         .maybeSingle();
 
-      if (byPublic) {
-        meeting = byPublic;
-      } else if (isUuid) {
-        // Parameterized fallback by internal UUID
-        const { data: byId } = await supabase
-          .from('meetings')
-          .select('id, public_id, tenant_id, title, status, provider, provider_room_url, deleted_at')
-          .eq('id', cleanId)
-          .is('deleted_at', null)
-          .maybeSingle();
-        meeting = byId;
+      if (idErr) {
+        return apiErrorResponse(idErr, 500, 'Unable to verify meeting record.');
       }
+      meeting = byId;
     }
 
-    if (!meeting || meeting.deleted_at) {
+    if (!meeting || meeting.deleted_at || !meeting.tenant_id || !meeting.id || !meeting.public_id) {
       return NextResponse.json({ error: 'MEETING_NOT_FOUND', message: 'Meeting not found' }, { status: 404 });
     }
 
-    if (meeting.status === 'COMPLETED') {
+    // F-75-01: Strictly enforce exact authoritative participant_access === 'PUBLIC_TOKEN' (fail-closed).
+    // Never substitute a default, never infer public access from meeting ID/URL, and never trust client input.
+    if (meeting.participant_access !== 'PUBLIC_TOKEN') {
+      return NextResponse.json(
+        {
+          error: 'GUEST_ACCESS_DISABLED',
+          message: 'This meeting does not accept public guest requests. Please sign in with your Clasptek account.',
+        },
+        { status: 403 }
+      );
+    }
+
+    // F-75-01: Explicit lifecycle allowlist — only SCHEDULED and LIVE meetings may accept new guest requests.
+    const meetingStatus = typeof meeting.status === 'string' ? meeting.status : '';
+    if (meetingStatus === 'COMPLETED' || meetingStatus === 'ENDED') {
       return NextResponse.json(
         { error: 'MEETING_ENDED', message: 'This meeting has completed. New guests cannot join.' },
         { status: 400 }
       );
     }
 
-    if (meeting.status === 'CANCELLED') {
+    if (meetingStatus === 'CANCELLED') {
       return NextResponse.json(
         { error: 'MEETING_CANCELLED', message: 'This meeting has been cancelled.' },
         { status: 400 }
       );
     }
 
-    // Both LiveKit and Google Meet meetings register a pending waiting room request
-    // DO NOT return redirectUrl directly here (Finding V-01 / V-03)
+    if (meetingStatus !== 'SCHEDULED' && meetingStatus !== 'LIVE') {
+      return NextResponse.json(
+        { error: 'MEETING_NOT_JOINABLE', message: 'This meeting is not open for guest entry.' },
+        { status: 400 }
+      );
+    }
+
+    // DEC-63-01: Google Meet meetings manage their own lobby and never use LiveKit guest waiting-room tokens.
+    const normalizedProvider = String(meeting.provider || meeting.sfu_provider || 'livekit').trim().toLowerCase();
+    if (normalizedProvider === 'google_meet') {
+      return NextResponse.json(
+        {
+          error: 'PROVIDER_UNSUPPORTED',
+          message: 'Google Meet meetings manage guest admission directly in Google Meet and do not use Clasptek waiting-room tokens.',
+        },
+        { status: 400 }
+      );
+    }
+
     const result = await createGuestRequest({
       tenantId: meeting.tenant_id,
       meetingId: meeting.id,
@@ -122,6 +167,17 @@ export async function POST(req: NextRequest) {
       guestOrganization: guestOrganization ? String(guestOrganization).trim() : null,
     });
 
+    if (!result.success || !result.requestId || !result.requestToken) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'PERSISTENCE_ERROR',
+          message: 'Unable to submit guest join request right now. Please try again.',
+        },
+        { status: 500 }
+      );
+    }
+
     return NextResponse.json({
       success: true,
       requestId: result.requestId,
@@ -130,7 +186,6 @@ export async function POST(req: NextRequest) {
       message: 'Your request has been submitted. Please wait for the host to admit you.',
     });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Internal Server Error';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return apiErrorResponse(err, 500, 'Unable to submit guest join request.');
   }
 }

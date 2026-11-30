@@ -1,39 +1,49 @@
 /**
  * lib/meetings/guest-requests.ts — Clasptek Meetings LiveKit Only
- * Service module for External Guest Requests and Waiting Room Lifecycle.
- * Supports:
- * - Request creation (PENDING)
- * - Guest status polling by secure session secret
- * - Host listing of pending and active requests
- * - Host decision (APPROVE with short-lived LiveKit token, REJECT, REVOKE)
- * - Dual-layer storage: Supabase PostgreSQL `public.meeting_guest_requests`
- *   with resilient in-memory fallback if the migration has not yet been applied.
+ * Production Service Module for External Guest Requests and Waiting Room Lifecycle.
+ *
+ * Security invariants (Phase 2B.4A.9 — R-14 / R-18 / R-19 / R-20; DEC-63-01):
+ * - Least-privilege host authorization: strictly Super Admin (tenant-scoped) or
+ *   Facilitator explicitly assigned to the actual meeting (meetings.facilitator_id
+ *   OR cohorts.lead_facilitator_id). Finance Manager, Finance Staff, Finance Viewer,
+ *   Staff, Student, and unknown roles are DENIED.
+ * - PostgreSQL (`public.meeting_guest_requests`) is the sole authoritative store.
+ * - Strict state-transition validation & conditional optimistic concurrency
+ *   (.eq('status', expectedCurrentStatus)) via internal guest-decision-core.ts.
+ * - Google Meet guest LiveKit waiting-room approval fails closed with INVALID_PROVIDER.
+ * - ZERO test-only dependency-injection hooks are exported from this module (R-20).
  */
 
 import crypto from 'crypto';
 import { createSupabaseServiceClient, createServerClient } from '@/lib/supabase/server';
 import { getSFUService } from '@/lib/meetings/sfu';
+import {
+  PERMITTED_GUEST_HOST_ROLES,
+  executeGuestDecisionInternal,
+  isApprovalEligibleMeetingStatus,
+  isPublicTokenParticipantAccess,
+  mapDbRowToGuestDecisionMeeting,
+  type AuthoritativeReadResult,
+  type DecideGuestRequestDeps,
+  type DecideGuestRequestParams,
+  type GuestDecisionActualMeeting,
+  type GuestDecisionResult,
+  type GuestRequestRecord,
+  type GuestRequestStatus,
+} from '@/lib/meetings/guest-decision-core';
 
-export interface GuestRequestRecord {
-  id: string;
-  tenantId: string;
-  meetingId: string;
-  meetingPublicId: string;
-  guestName: string;
-  guestEmail: string;
-  guestOrganization?: string | null;
-  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVOKED' | 'EXPIRED';
-  requestToken: string;
-  livekitToken?: string | null;
-  livekitServerUrl?: string | null;
-  requestedAt: string;
-  decidedAt?: string | null;
-  decidedBy?: string | null;
-  expiresAt: string;
-}
-
-// Resilient memory store for environments where migration has not yet been applied
-const memoryGuestRequests = new Map<string, GuestRequestRecord>();
+export {
+  PERMITTED_GUEST_HOST_ROLES,
+  isApprovalEligibleMeetingStatus,
+  isPublicTokenParticipantAccess,
+  mapDbRowToGuestDecisionMeeting,
+  type AuthoritativeReadResult,
+  type DecideGuestRequestParams,
+  type GuestDecisionActualMeeting,
+  type GuestDecisionResult,
+  type GuestRequestRecord,
+  type GuestRequestStatus,
+};
 
 function generateId(prefix: string): string {
   return `${prefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -43,8 +53,146 @@ function generateSecureToken(): string {
   return crypto.randomBytes(32).toString('hex');
 }
 
+function mapGuestRequestRow(data: Record<string, unknown>): GuestRequestRecord {
+  return {
+    id: String(data.id),
+    tenantId: String(data.tenant_id),
+    meetingId: String(data.meeting_id),
+    meetingPublicId: String(data.meeting_public_id),
+    guestName: String(data.guest_name),
+    guestEmail: String(data.guest_email),
+    guestOrganization: (data.guest_organization as string | null) ?? null,
+    status: data.status as GuestRequestStatus,
+    requestToken: String(data.request_token ?? ''),
+    livekitToken: (data.livekit_token as string | null) ?? null,
+    livekitServerUrl: (data.livekit_server_url as string | null) ?? null,
+    requestedAt: String(data.requested_at),
+    decidedAt: (data.decided_at as string | null) ?? null,
+    decidedBy: (data.decided_by as string | null) ?? null,
+    expiresAt: String(data.expires_at),
+  };
+}
+
 /**
- * Create a pending guest request
+ * R-14C: Shared facilitator-assignment check used identically by BOTH
+ * GET /api/meetings/guest/requests and POST /api/meetings/guest/decision.
+ */
+export async function checkFacilitatorMeetingAssignment(
+  userId: string,
+  tenantId: string,
+  meeting: Pick<GuestDecisionActualMeeting, 'tenantId' | 'facilitatorId' | 'cohortId'>
+): Promise<AuthoritativeReadResult<boolean>> {
+  const cleanUserId = String(userId || '').trim();
+  const cleanTenantId = String(tenantId || '').trim();
+  if (!cleanUserId || !cleanTenantId || meeting.tenantId !== cleanTenantId) {
+    return { ok: true, data: false };
+  }
+
+  try {
+    const supabase = createSupabaseServiceClient();
+    const { data: pers, error: persErr } = await supabase
+      .from('personnel')
+      .select('id')
+      .eq('user_id', cleanUserId)
+      .eq('tenant_id', cleanTenantId)
+      .maybeSingle();
+
+    if (persErr) {
+      return { ok: false, error: 'Unable to verify facilitator personnel assignment.' };
+    }
+
+    const persId = pers?.id;
+    if (!persId) {
+      return { ok: true, data: false };
+    }
+
+    if (meeting.facilitatorId && meeting.facilitatorId === persId) {
+      return { ok: true, data: true };
+    }
+
+    if (meeting.cohortId) {
+      const { data: assignedCohort, error: cohortErr } = await supabase
+        .from('cohorts')
+        .select('id')
+        .eq('id', meeting.cohortId)
+        .eq('lead_facilitator_id', persId)
+        .eq('tenant_id', cleanTenantId)
+        .maybeSingle();
+
+      if (cohortErr) {
+        return { ok: false, error: 'Unable to verify cohort facilitator assignment.' };
+      }
+
+      if (assignedCohort) {
+        return { ok: true, data: true };
+      }
+    }
+
+    return { ok: true, data: false };
+  } catch {
+    return { ok: false, error: 'Unable to verify facilitator assignment.' };
+  }
+}
+
+/**
+ * R-14A / R-14C: Shared host authorization gate for guest-request listing & decisions.
+ */
+export async function authorizeMeetingGuestHost(
+  params: {
+    userId: string;
+    role: string;
+    tenantId: string;
+    meeting: Pick<GuestDecisionActualMeeting, 'tenantId' | 'facilitatorId' | 'cohortId'>;
+  },
+  assignmentChecker: typeof checkFacilitatorMeetingAssignment = checkFacilitatorMeetingAssignment
+): Promise<{ authorized: boolean; status: 'OK' | 'FORBIDDEN' | 'PERSISTENCE_ERROR'; error?: string }> {
+  const cleanRole = String(params.role || '').trim();
+  const cleanTenantId = String(params.tenantId || '').trim();
+  const cleanUserId = String(params.userId || '').trim();
+
+  if (!cleanUserId || !cleanTenantId || params.meeting.tenantId !== cleanTenantId) {
+    return {
+      authorized: false,
+      status: 'FORBIDDEN',
+      error: 'You are not authorized to access guest requests for this meeting.',
+    };
+  }
+
+  if (!PERMITTED_GUEST_HOST_ROLES.has(cleanRole)) {
+    return {
+      authorized: false,
+      status: 'FORBIDDEN',
+      error: 'Only meeting facilitators and Super Admins can manage meeting guest requests.',
+    };
+  }
+
+  if (cleanRole === 'Super Admin') {
+    return { authorized: true, status: 'OK' };
+  }
+
+  const assignedRes = await assignmentChecker(cleanUserId, cleanTenantId, params.meeting);
+  if (!assignedRes.ok) {
+    return {
+      authorized: false,
+      status: 'PERSISTENCE_ERROR',
+      error: 'Unable to verify meeting facilitator authorization.',
+    };
+  }
+
+  if (!assignedRes.data) {
+    return {
+      authorized: false,
+      status: 'FORBIDDEN',
+      error: 'You are not assigned as facilitator for this meeting or its cohort.',
+    };
+  }
+
+  return { authorized: true, status: 'OK' };
+}
+
+/**
+ * R-19A: Create a pending guest request with confirmed durable PostgreSQL persistence.
+ * Never returns requestId or requestToken unless the DB insert is confirmed.
  */
 export async function createGuestRequest(params: {
   tenantId: string;
@@ -53,7 +201,7 @@ export async function createGuestRequest(params: {
   guestName: string;
   guestEmail: string;
   guestOrganization?: string | null;
-}): Promise<{ success: boolean; requestId: string; requestToken: string }> {
+}): Promise<{ success: boolean; requestId: string; requestToken: string; error?: string }> {
   const id = generateId('greq');
   const requestToken = generateSecureToken();
   const now = new Date();
@@ -77,291 +225,278 @@ export async function createGuestRequest(params: {
     expiresAt,
   };
 
-  // Always store in memory for resilience
-  memoryGuestRequests.set(id, record);
-
-  // Attempt database persistence via service client
   try {
     const supabase = createSupabaseServiceClient();
-    await supabase.from('meeting_guest_requests').insert({
-      id: record.id,
-      tenant_id: record.tenantId,
-      meeting_id: record.meetingId,
-      meeting_public_id: record.meetingPublicId,
-      guest_name: record.guestName,
-      guest_email: record.guestEmail,
-      guest_organization: record.guestOrganization,
-      status: record.status,
-      request_token: record.requestToken,
-      requested_at: record.requestedAt,
-      expires_at: record.expiresAt,
-    });
-  } catch {
-    // Database table not present; memory fallback holds record
-  }
+    const { data, error } = await supabase
+      .from('meeting_guest_requests')
+      .insert({
+        id: record.id,
+        tenant_id: record.tenantId,
+        meeting_id: record.meetingId,
+        meeting_public_id: record.meetingPublicId,
+        guest_name: record.guestName,
+        guest_email: record.guestEmail,
+        guest_organization: record.guestOrganization,
+        status: record.status,
+        request_token: record.requestToken,
+        requested_at: record.requestedAt,
+        expires_at: record.expiresAt,
+      })
+      .select('id')
+      .single();
 
-  return { success: true, requestId: id, requestToken };
+    if (error || !data || data.id !== record.id) {
+      return {
+        success: false,
+        requestId: '',
+        requestToken: '',
+        error: 'Unable to create guest admission request.',
+      };
+    }
+
+    return { success: true, requestId: id, requestToken };
+  } catch {
+    return {
+      success: false,
+      requestId: '',
+      requestToken: '',
+      error: 'Unable to create guest admission request.',
+    };
+  }
 }
 
 /**
- * Look up guest request by ID and high-entropy requestToken (for guest polling)
+ * R-19B: Authoritative guest request lookup that cleanly distinguishes
+ * a database query failure (`ok: false`) from a genuine missing record (`ok: true, data: null`).
+ */
+export async function lookupGuestRequestByToken(
+  requestId: string,
+  requestToken: string
+): Promise<AuthoritativeReadResult<GuestRequestRecord>> {
+  const cleanId = String(requestId || '').trim();
+  const cleanToken = String(requestToken || '').trim();
+  if (!cleanId || !cleanToken) {
+    return { ok: true, data: null };
+  }
+
+  try {
+    const supabase = createSupabaseServiceClient();
+    const { data, error } = await supabase
+      .from('meeting_guest_requests')
+      .select('*')
+      .eq('id', cleanId)
+      .eq('request_token', cleanToken)
+      .maybeSingle();
+
+    if (error) {
+      return { ok: false, error: 'Unable to query guest access status.' };
+    }
+
+    if (!data) {
+      return { ok: true, data: null };
+    }
+
+    return { ok: true, data: mapGuestRequestRow(data as Record<string, unknown>) };
+  } catch {
+    return { ok: false, error: 'Unable to query guest access status.' };
+  }
+}
+
+/**
+ * Legacy helper retained for compatibility; returns null on missing or error.
+ * Prefer lookupGuestRequestByToken() for HTTP routes requiring 500 vs 404 separation.
  */
 export async function getGuestRequestByToken(
   requestId: string,
   requestToken: string
 ): Promise<GuestRequestRecord | null> {
-  // Check memory store first
-  const memoryRec = memoryGuestRequests.get(requestId);
-  if (memoryRec && memoryRec.requestToken === requestToken) {
-    return memoryRec;
-  }
-
-  // Attempt DB query
-  try {
-    const supabase = createSupabaseServiceClient();
-    const { data } = await supabase
-      .from('meeting_guest_requests')
-      .select('*')
-      .eq('id', requestId)
-      .eq('request_token', requestToken)
-      .maybeSingle();
-
-    if (data) {
-      const dbRec: GuestRequestRecord = {
-        id: data.id,
-        tenantId: data.tenant_id,
-        meetingId: data.meeting_id,
-        meetingPublicId: data.meeting_public_id,
-        guestName: data.guest_name,
-        guestEmail: data.guest_email,
-        guestOrganization: data.guest_organization,
-        status: data.status,
-        requestToken: data.request_token,
-        livekitToken: data.livekit_token,
-        livekitServerUrl: data.livekit_server_url,
-        requestedAt: data.requested_at,
-        decidedAt: data.decided_at,
-        decidedBy: data.decided_by,
-        expiresAt: data.expires_at,
-      };
-      memoryGuestRequests.set(dbRec.id, dbRec);
-      return dbRec;
-    }
-  } catch {
-    // DB query error
-  }
-
-  return null;
+  const res = await lookupGuestRequestByToken(requestId, requestToken);
+  return res.ok ? res.data : null;
 }
 
 /**
- * List pending guest requests for a meeting (Host view)
+ * List guest requests for a meeting (Host view).
+ * Queries strictly non-secret columns from PostgreSQL via authenticated client.
  */
 export async function listGuestRequestsForMeeting(
   meetingPublicId: string,
   tenantId: string
-): Promise<GuestRequestRecord[]> {
-  const results: GuestRequestRecord[] = [];
-
-  // 1. Check memory store
-  for (const rec of memoryGuestRequests.values()) {
-    if (rec.meetingPublicId === meetingPublicId && rec.tenantId === tenantId) {
-      results.push(rec);
-    }
-  }
-
-  // 2. Attempt DB query if possible
+): Promise<{ ok: true; requests: GuestRequestRecord[] } | { ok: false; error: string }> {
   try {
     const supabase = await createServerClient();
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('meeting_guest_requests')
-      .select('*')
+      .select(
+        'id, tenant_id, meeting_id, meeting_public_id, guest_name, guest_email, guest_organization, status, requested_at, decided_at, decided_by, expires_at'
+      )
       .eq('meeting_public_id', meetingPublicId)
       .eq('tenant_id', tenantId)
       .order('requested_at', { ascending: false });
 
-    if (data && Array.isArray(data)) {
-      for (const row of data) {
-        if (!results.some((r) => r.id === row.id)) {
-          results.push({
-            id: row.id,
-            tenantId: row.tenant_id,
-            meetingId: row.meeting_id,
-            meetingPublicId: row.meeting_public_id,
-            guestName: row.guest_name,
-            guestEmail: row.guest_email,
-            guestOrganization: row.guest_organization,
-            status: row.status,
-            requestToken: row.request_token,
-            livekitToken: row.livekit_token,
-            livekitServerUrl: row.livekit_server_url,
-            requestedAt: row.requested_at,
-            decidedAt: row.decided_at,
-            decidedBy: row.decided_by,
-            expiresAt: row.expires_at,
-          });
-        }
-      }
+    if (error) {
+      return { ok: false, error: 'Unable to load guest requests for this meeting.' };
     }
-  } catch {
-    // DB not available, rely on memory store
-  }
 
-  return results;
+    const rows = Array.isArray(data)
+      ? data.map((row) =>
+          mapGuestRequestRow({
+            ...(row as Record<string, unknown>),
+            request_token: '',
+            livekit_token: null,
+            livekit_server_url: null,
+          })
+        )
+      : [];
+
+    return { ok: true, requests: rows };
+  } catch {
+    return { ok: false, error: 'Unable to load guest requests for this meeting.' };
+  }
 }
 
 /**
- * Host Decision: APPROVE, REJECT, or REVOKE
+ * Production Host Decision entry point: APPROVE, REJECT, or REVOKE.
+ * Uses PostgreSQL as the sole authoritative store with conditional optimistic concurrency.
  */
-export async function decideGuestRequest(params: {
-  requestId: string;
-  decision: 'APPROVE' | 'REJECT' | 'REVOKE';
-  deciderUserId: string;
-  tenantId: string;
-  meetingPublicId: string;
-}): Promise<{ success: boolean; status: string; error?: string }> {
-  // Find record
-  let record = memoryGuestRequests.get(params.requestId);
+export async function decideGuestRequest(
+  params: DecideGuestRequestParams
+): Promise<GuestDecisionResult> {
+  const defaultDeps: DecideGuestRequestDeps = {
+    async loadRequest(requestId, tenantId) {
+      try {
+        const supabase = createSupabaseServiceClient();
+        const { data, error } = await supabase
+          .from('meeting_guest_requests')
+          .select('*')
+          .eq('id', requestId)
+          .eq('tenant_id', tenantId)
+          .maybeSingle();
 
-  if (!record) {
-    try {
-      const supabase = createSupabaseServiceClient();
-      const { data } = await supabase
-        .from('meeting_guest_requests')
-        .select('*')
-        .eq('id', params.requestId)
-        .eq('tenant_id', params.tenantId)
-        .maybeSingle();
-
-      if (data) {
-        record = {
-          id: data.id,
-          tenantId: data.tenant_id,
-          meetingId: data.meeting_id,
-          meetingPublicId: data.meeting_public_id,
-          guestName: data.guest_name,
-          guestEmail: data.guest_email,
-          guestOrganization: data.guest_organization,
-          status: data.status,
-          requestToken: data.request_token,
-          livekitToken: data.livekit_token,
-          livekitServerUrl: data.livekit_server_url,
-          requestedAt: data.requested_at,
-          decidedAt: data.decided_at,
-          decidedBy: data.decided_by,
-          expiresAt: data.expires_at,
-        };
-        memoryGuestRequests.set(record.id, record);
-      }
-    } catch {
-      // Ignore
-    }
-  }
-
-  if (!record) {
-    return { success: false, status: 'NOT_FOUND', error: 'Guest request not found.' };
-  }
-
-  // Cross-tenant verification
-  if (record.tenantId !== params.tenantId) {
-    return { success: false, status: 'FORBIDDEN', error: 'Cross-tenant access forbidden.' };
-  }
-
-  // Check guest request expiration
-  if (new Date(record.expiresAt) <= new Date()) {
-    return { success: false, status: 'EXPIRED', error: 'Guest request has expired.' };
-  }
-
-  const nowIso = new Date().toISOString();
-
-  if (params.decision === 'APPROVE') {
-    // Enforce invariants: Never issue LiveKit tokens for Google Meet meetings or closed sessions
-    try {
-      const { getMeetingById } = await import('@/lib/meetings/queries');
-      const mRes = await getMeetingById(record.meetingPublicId);
-      if (mRes.data && (mRes.data.sfuProvider === 'google_meet' || (mRes.data.sfuProvider as string) === 'GOOGLE_MEET')) {
-        record.status = 'APPROVED';
-        record.livekitToken = 'GOOGLE_MEET';
-        record.livekitServerUrl = mRes.data.providerRoomUrl || null;
-        record.decidedAt = nowIso;
-        record.decidedBy = params.deciderUserId;
-        memoryGuestRequests.set(record.id, record);
-        try {
-          const supabase = createSupabaseServiceClient();
-          await supabase
-            .from('meeting_guest_requests')
-            .update({
-              status: record.status,
-              livekit_token: record.livekitToken,
-              livekit_server_url: record.livekitServerUrl,
-              decided_at: record.decidedAt,
-              decided_by: record.decidedBy,
-              updated_at: nowIso,
-            })
-            .eq('id', record.id);
-        } catch {
-          // Handled in memory
+        if (error) {
+          return { ok: false, error: 'Database read error loading guest request.' };
         }
-        return { success: true, status: 'APPROVED' };
+
+        if (!data) {
+          return { ok: true, data: null };
+        }
+
+        return { ok: true, data: mapGuestRequestRow(data as Record<string, unknown>) };
+      } catch {
+        return { ok: false, error: 'Unexpected error loading guest request.' };
       }
-      if (mRes.data && (mRes.data.status === 'COMPLETED' || mRes.data.status === 'CANCELLED')) {
+    },
+
+    async loadMeeting(meetingPublicId, tenantId) {
+      const cleanPublicId = String(meetingPublicId || '').trim();
+      const cleanTenant = String(tenantId || '').trim();
+      if (!cleanPublicId || !cleanTenant) {
+        return { ok: true, data: null };
+      }
+
+      try {
+        // F-39A-01 / F-39C-02: Query authoritative raw meetings columns directly using the
+        // validated tenantId passed from executeGuestDecisionInternal (never closing over raw
+        // params.tenantId and bypassing display fallback coercion in mapDbRowToMeeting).
+        const supabase = createSupabaseServiceClient();
+        const { data, error } = await supabase
+          .from('meetings')
+          .select(
+            'id, tenant_id, public_id, participant_access, facilitator_id, cohort_id, provider, status, deleted_at'
+          )
+          .eq('public_id', cleanPublicId)
+          .eq('tenant_id', cleanTenant)
+          .is('deleted_at', null)
+          .maybeSingle();
+
+        if (error) {
+          return { ok: false, error: 'Database read error loading associated meeting.' };
+        }
+        if (!data) {
+          return { ok: true, data: null };
+        }
+
         return {
-          success: false,
-          status: 'MEETING_CLOSED',
-          error: 'Cannot admit guests to an ended or cancelled meeting.',
+          ok: true,
+          data: mapDbRowToGuestDecisionMeeting(data as Record<string, unknown>),
+        };
+      } catch {
+        return { ok: false, error: 'Unexpected error loading associated meeting.' };
+      }
+    },
+
+    async isFacilitatorAssignedToMeeting(deciderUserId, tenantId, meeting) {
+      return checkFacilitatorMeetingAssignment(deciderUserId, tenantId, meeting);
+    },
+
+    async generateGuestToken(record) {
+      const sfu = getSFUService();
+      return sfu.generateParticipantToken({
+        roomId: record.meetingPublicId,
+        participantId: `guest_${record.id}`,
+        participantName: `${record.guestName} (Guest)`,
+        isHost: false,
+        role: 'GUEST',
+        ttlSeconds: 2 * 60 * 60,
+        canPublish: true,
+      });
+    },
+
+    async persistDecision(record, expectedCurrentStatus, tenantId, meetingPublicId, updatedAt) {
+      try {
+        const supabase = createSupabaseServiceClient();
+        const { data, error } = await supabase
+          .from('meeting_guest_requests')
+          .update({
+            status: record.status,
+            livekit_token: record.livekitToken,
+            livekit_server_url: record.livekitServerUrl,
+            decided_at: record.decidedAt,
+            decided_by: record.decidedBy,
+            updated_at: updatedAt,
+          })
+          .eq('id', record.id)
+          .eq('tenant_id', tenantId)
+          .eq('meeting_public_id', meetingPublicId)
+          .eq('status', expectedCurrentStatus)
+          .select('id, status')
+          .maybeSingle();
+
+        if (error) {
+          return {
+            ok: false,
+            reason: 'PERSISTENCE_ERROR',
+            error: 'Failed to persist guest decision in PostgreSQL.',
+          };
+        }
+
+        // R-18B: Zero affected rows means the request state changed concurrently
+        if (!data || data.id !== record.id) {
+          return {
+            ok: false,
+            reason: 'CONFLICT',
+            error: 'Guest request state changed concurrently.',
+          };
+        }
+
+        const persistedStatus = data.status as 'APPROVED' | 'REJECTED' | 'REVOKED';
+        if (!['APPROVED', 'REJECTED', 'REVOKED'].includes(persistedStatus)) {
+          return {
+            ok: false,
+            reason: 'PERSISTENCE_ERROR',
+            error: 'Unexpected persisted guest decision status.',
+          };
+        }
+
+        return { ok: true, persistedStatus };
+      } catch {
+        return {
+          ok: false,
+          reason: 'PERSISTENCE_ERROR',
+          error: 'Unexpected persistence error.',
         };
       }
-    } catch {
-      // ignore
-    }
+    },
+  };
 
-    // Generate restricted short-lived LiveKit token (2 hours TTL, role: GUEST, roomAdmin: false)
-    const sfu = getSFUService();
-    const tokenResult = await sfu.generateParticipantToken({
-      roomId: record.meetingPublicId,
-      participantId: `guest_${record.id}`,
-      participantName: `${record.guestName} (Guest)`,
-      isHost: false,
-      role: 'GUEST',
-      ttlSeconds: 2 * 60 * 60,
-      canPublish: true,
-    });
-
-    record.status = 'APPROVED';
-    record.livekitToken = tokenResult.token;
-    record.livekitServerUrl = tokenResult.serverUrl;
-    record.decidedAt = nowIso;
-    record.decidedBy = params.deciderUserId;
-  } else if (params.decision === 'REJECT') {
-    record.status = 'REJECTED';
-    record.decidedAt = nowIso;
-    record.decidedBy = params.deciderUserId;
-  } else if (params.decision === 'REVOKE') {
-    record.status = 'REVOKED';
-    record.livekitToken = null;
-    record.decidedAt = nowIso;
-    record.decidedBy = params.deciderUserId;
-  }
-
-  memoryGuestRequests.set(record.id, record);
-
-  // Update DB record
-  try {
-    const supabase = createSupabaseServiceClient();
-    await supabase
-      .from('meeting_guest_requests')
-      .update({
-        status: record.status,
-        livekit_token: record.livekitToken,
-        livekit_server_url: record.livekitServerUrl,
-        decided_at: record.decidedAt,
-        decided_by: record.decidedBy,
-        updated_at: nowIso,
-      })
-      .eq('id', record.id);
-  } catch {
-    // Handled in memory
-  }
-
-  return { success: true, status: record.status };
+  return executeGuestDecisionInternal(params, defaultDeps);
 }

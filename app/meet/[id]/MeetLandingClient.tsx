@@ -45,6 +45,96 @@ interface MeetLandingClientProps {
   currentUser: SafeUser | null;
 }
 
+/**
+ * F-75-01 / F-39A-02: Pure client-side public guest eligibility check reflecting
+ * authoritative server-provided meeting metadata. Server-side POST /api/meetings/guest/request
+ * independently enforces PUBLIC_TOKEN, provider, and lifecycle rules.
+ */
+export function isPublicGuestMeetingEligible(meeting: SafeMeeting | null | undefined): boolean {
+  return Boolean(
+    meeting &&
+      meeting.publicId &&
+      meeting.participantAccess === 'PUBLIC_TOKEN' &&
+      meeting.provider !== 'google_meet' &&
+      (meeting.status === 'SCHEDULED' || meeting.status === 'LIVE')
+  );
+}
+
+export interface GuestSubmissionOutcome {
+  submitted: boolean;
+  requestId?: string;
+  requestToken?: string;
+  errorMessage?: string;
+}
+
+/**
+ * F-39A-02: Extracted runtime submission guard & dispatcher invoked directly by
+ * MeetLandingClient.handleGuestSubmit. Fails closed (zero fetch calls) whenever
+ * the meeting is not eligible for public guest entry or inputs are invalid.
+ */
+export async function executeGuestRequestSubmission(params: {
+  meeting: SafeMeeting | null | undefined;
+  guestName: string;
+  guestEmail: string;
+  guestOrg?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<GuestSubmissionOutcome> {
+  const { meeting, guestName, guestEmail, guestOrg = '', fetchImpl = fetch } = params;
+
+  if (meeting?.status === 'CANCELLED') {
+    return {
+      submitted: false,
+      errorMessage: 'This meeting has been cancelled and cannot be joined.',
+    };
+  }
+  if (!isPublicGuestMeetingEligible(meeting)) {
+    return {
+      submitted: false,
+      errorMessage:
+        meeting?.provider === 'google_meet'
+          ? 'Google Meet meetings manage guest admission directly in Google Meet. Please sign in to Clasptek or use your Google Meet invitation.'
+          : 'This meeting does not accept public guest requests. Please sign in with your Clasptek account.',
+    };
+  }
+  if (!guestName.trim()) {
+    return { submitted: false, errorMessage: 'Please enter your full name.' };
+  }
+  if (!guestEmail.trim() || !guestEmail.includes('@')) {
+    return { submitted: false, errorMessage: 'Please provide a valid email address.' };
+  }
+
+  try {
+    const res = await fetchImpl('/api/meetings/guest/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        publicId: meeting!.publicId,
+        guestName: guestName.trim(),
+        guestEmail: guestEmail.trim(),
+        guestOrganization: guestOrg.trim() || undefined,
+      }),
+    });
+
+    const data = await res.json();
+    if (res.ok && data.success) {
+      return {
+        submitted: true,
+        requestId: data.requestId,
+        requestToken: data.requestToken,
+      };
+    }
+    return {
+      submitted: false,
+      errorMessage: data.message || data.error || 'Could not submit guest request.',
+    };
+  } catch {
+    return {
+      submitted: false,
+      errorMessage: 'Network error submitting request.',
+    };
+  }
+}
+
 export function MeetLandingClient({ meeting, currentUser }: MeetLandingClientProps) {
   const [viewState, setViewState] = useState<'idle' | 'waiting' | 'connected' | 'rejected'>('idle');
   const [guestName, setGuestName] = useState<string>('');
@@ -93,6 +183,10 @@ export function MeetLandingClient({ meeting, currentUser }: MeetLandingClientPro
     year: 'numeric',
   });
   const timeFormatted = `${startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} – ${endDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+
+  // F-75-01: Client-side public guest form visibility reflects authoritative meeting configuration.
+  // Server-side POST /api/meetings/guest/request independently enforces PUBLIC_TOKEN and lifecycle rules.
+  const isPublicGuestEligible = isPublicGuestMeetingEligible(meeting);
 
   // Direct Join for Authenticated Users
   const handleAuthenticatedJoin = async () => {
@@ -143,47 +237,25 @@ export function MeetLandingClient({ meeting, currentUser }: MeetLandingClientPro
   // Submit Guest Entry Request
   const handleGuestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (meeting.status === 'CANCELLED') {
-      setErrorMessage('This meeting has been cancelled and cannot be joined.');
-      return;
-    }
-    if (!guestName.trim()) {
-      setErrorMessage('Please enter your full name.');
-      return;
-    }
-    if (!guestEmail.trim() || !guestEmail.includes('@')) {
-      setErrorMessage('Please provide a valid email address.');
-      return;
-    }
-
     setIsSubmitting(true);
     setErrorMessage(null);
-
     try {
-      const res = await fetch('/api/meetings/guest/request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          publicId: meeting.publicId,
-          guestName: guestName.trim(),
-          guestEmail: guestEmail.trim(),
-          guestOrganization: guestOrg.trim() || undefined,
-        }),
+      const outcome = await executeGuestRequestSubmission({
+        meeting,
+        guestName,
+        guestEmail,
+        guestOrg,
       });
-
-      const data = await res.json();
-      if (res.ok && data.success) {
+      if (outcome.submitted && outcome.requestId && outcome.requestToken) {
         setGuestSession({
-          requestId: data.requestId,
-          requestToken: data.requestToken,
+          requestId: outcome.requestId,
+          requestToken: outcome.requestToken,
         });
         setViewState('waiting');
-        startWaitingRoomPolling(data.requestId, data.requestToken);
+        startWaitingRoomPolling(outcome.requestId, outcome.requestToken);
       } else {
-        setErrorMessage(data.message || data.error || 'Could not submit guest request.');
+        setErrorMessage(outcome.errorMessage || 'Could not submit guest request.');
       }
-    } catch {
-      setErrorMessage('Network error submitting request.');
     } finally {
       setIsSubmitting(false);
     }
@@ -558,26 +630,8 @@ export function MeetLandingClient({ meeting, currentUser }: MeetLandingClientPro
                       : '🎥 Join Live Room'}
                   </button>
                 </div>
-              ) : (
+              ) : isPublicGuestEligible ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                  {meeting.provider === 'google_meet' && (
-                    <div
-                      style={{
-                        padding: 14,
-                        background: '#0B2038',
-                        borderRadius: 10,
-                        border: '1px solid #1E3A5F',
-                        fontSize: 13,
-                        lineHeight: 1.5,
-                        color: '#94a3b8',
-                      }}
-                    >
-                      <div style={{ fontWeight: 700, color: '#38bdf8', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span>🌐</span> Google Meet Classroom
-                      </div>
-                      This session is hosted on Google Meet. Request guest admission below to be admitted by the facilitator.
-                    </div>
-                  )}
                 <form onSubmit={handleGuestSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                   <div>
                     <label style={{ display: 'block', fontSize: 12.5, fontWeight: 600, color: '#cbd5e1', marginBottom: 6 }}>
@@ -667,6 +721,47 @@ export function MeetLandingClient({ meeting, currentUser }: MeetLandingClientPro
                     </a>
                   </div>
                 </form>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  <div
+                    style={{
+                      padding: 16,
+                      background: '#0f172a',
+                      borderRadius: 10,
+                      border: '1px solid #334155',
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      color: '#cbd5e1',
+                      textAlign: 'center',
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, fontSize: 15, color: '#ffffff', marginBottom: 6 }}>
+                      {meeting.provider === 'google_meet'
+                        ? 'Google Meet Session — Sign In Required'
+                        : 'Clasptek Account Required'}
+                    </div>
+                    <div>
+                      {meeting.provider === 'google_meet'
+                        ? 'This session is hosted on Google Meet and does not use public Clasptek waiting-room requests. Sign in with your authorized Clasptek account to continue.'
+                        : 'Public guest requests are not enabled for this meeting. Please sign in with your authorized Clasptek account to join.'}
+                    </div>
+                  </div>
+                  <a
+                    href={`/login?next=${encodeURIComponent(`/meet/${meeting.publicId}`)}`}
+                    className="cp-btn primary"
+                    style={{
+                      width: '100%',
+                      padding: '12px 18px',
+                      fontSize: 14,
+                      fontWeight: 700,
+                      justifyContent: 'center',
+                      textAlign: 'center',
+                      textDecoration: 'none',
+                    }}
+                  >
+                    Sign In to Join Classroom
+                  </a>
                 </div>
               )}
             </>
