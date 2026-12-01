@@ -18,6 +18,12 @@
  */
 
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import {
+  extractProjectRef,
+  validateSupabaseBrowserProjectRef,
+  PRODUCTION_PROJECT_REF,
+  STAGING_PROJECT_REF,
+} from '@/lib/supabase/project-guard';
 
 export type PostgresStatus =
   | 'CONNECTING'
@@ -37,11 +43,72 @@ export interface DatabaseHealthDiagnostic {
   httpStatus: number | null;
   tenantId: string | null;
   projectRef: string;
+  projectName?: string;
+  configValid?: boolean;
   errorDetails: string | null;
   probeTimestamp: string;
 }
 
-export const CANONICAL_PROJECT_REF = 'logaawoigfxnisimfatf';
+export interface ActiveHealthProjectConfig {
+  projectRef: string;
+  projectName: string;
+  configValid: boolean;
+  configError: string | null;
+}
+
+/**
+ * AUTH-46D-03: Resolves active Supabase project identity dynamically from validated
+ * browser configuration via project-guard.ts. Never hardcodes production as canonical
+ * and fails closed with 'unconfigured' or 'invalid' if identity cannot be verified.
+ */
+export function resolveActiveHealthProjectConfig(): ActiveHealthProjectConfig {
+  const rawUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  if (!rawUrl) {
+    return {
+      projectRef: 'unconfigured',
+      projectName: 'Unconfigured',
+      configValid: false,
+      configError: 'SUPABASE_CONFIG_ERROR: NEXT_PUBLIC_SUPABASE_URL is missing or empty.',
+    };
+  }
+
+  try {
+    const validatedUrl = validateSupabaseBrowserProjectRef(rawUrl, 'NEXT_PUBLIC_SUPABASE_URL');
+    const ref = extractProjectRef(validatedUrl);
+    if (!ref) {
+      return {
+        projectRef: 'invalid',
+        projectName: 'Configuration Invalid',
+        configValid: false,
+        configError: 'SUPABASE_CONFIG_ERROR: Unable to extract validated Supabase project reference.',
+      };
+    }
+
+    const projectName =
+      ref === STAGING_PROJECT_REF
+        ? 'Clasptek Staging'
+        : ref === PRODUCTION_PROJECT_REF
+          ? 'Clasptek Enterprise (Production)'
+          : 'Unknown Project';
+
+    return {
+      projectRef: ref,
+      projectName,
+      configValid: true,
+      configError: null,
+    };
+  } catch (err: unknown) {
+    return {
+      projectRef: 'invalid',
+      projectName: 'Configuration Invalid',
+      configValid: false,
+      configError:
+        err instanceof Error
+          ? err.message
+          : 'SUPABASE_CONFIG_ERROR: Supabase browser project validation failed.',
+    };
+  }
+}
 
 export const INITIAL_DIAGNOSTIC_STATE: DatabaseHealthDiagnostic = {
   status: 'CONNECTING',
@@ -51,7 +118,9 @@ export const INITIAL_DIAGNOSTIC_STATE: DatabaseHealthDiagnostic = {
   lastSuccessfulRead: null,
   httpStatus: null,
   tenantId: null,
-  projectRef: CANONICAL_PROJECT_REF,
+  projectRef: 'unconfigured',
+  projectName: 'Resolving...',
+  configValid: false,
   errorDetails: null,
   probeTimestamp: new Date().toISOString(),
 };
@@ -61,6 +130,24 @@ export const INITIAL_DIAGNOSTIC_STATE: DatabaseHealthDiagnostic = {
  */
 export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic> {
   const probeTimestamp = new Date().toISOString();
+  const activeProject = resolveActiveHealthProjectConfig();
+
+  if (!activeProject.configValid) {
+    return {
+      status: 'POSTGRESQL_UNREACHABLE',
+      statusLabel: '🔴 POSTGRESQL UNREACHABLE',
+      dotClass: 'fallback',
+      latencyMs: null,
+      lastSuccessfulRead: null,
+      httpStatus: 0,
+      tenantId: null,
+      projectRef: activeProject.projectRef,
+      projectName: activeProject.projectName,
+      configValid: false,
+      errorDetails: activeProject.configError || 'Supabase configuration is invalid or unconfigured.',
+      probeTimestamp,
+    };
+  }
 
   let supabase: ReturnType<typeof getSupabaseBrowserClient>;
   try {
@@ -74,7 +161,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
       lastSuccessfulRead: null,
       httpStatus: 0,
       tenantId: null,
-      projectRef: CANONICAL_PROJECT_REF,
+      projectRef: activeProject.projectRef,
+      projectName: activeProject.projectName,
+      configValid: false,
       errorDetails: err instanceof Error ? err.message : 'Supabase browser client unavailable',
       probeTimestamp,
     };
@@ -92,7 +181,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
         lastSuccessfulRead: null,
         httpStatus: 401,
         tenantId: null,
-        projectRef: CANONICAL_PROJECT_REF,
+        projectRef: activeProject.projectRef,
+        projectName: activeProject.projectName,
+        configValid: true,
         errorDetails: authErr?.message || 'No active authenticated session detected. Please sign in.',
         probeTimestamp,
       };
@@ -109,7 +200,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
         lastSuccessfulRead: null,
         httpStatus: 403,
         tenantId: null,
-        projectRef: CANONICAL_PROJECT_REF,
+        projectRef: activeProject.projectRef,
+        projectName: activeProject.projectName,
+        configValid: true,
         errorDetails:
           tenantErr?.message ||
           'Authenticated user has no active tenant membership. get_auth_tenant_id() returned null.',
@@ -135,7 +228,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
           lastSuccessfulRead: null,
           httpStatus: 401,
           tenantId,
-          projectRef: CANONICAL_PROJECT_REF,
+          projectRef: activeProject.projectRef,
+          projectName: activeProject.projectName,
+          configValid: true,
           errorDetails: progErr.message,
           probeTimestamp,
         };
@@ -149,7 +244,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
           lastSuccessfulRead: null,
           httpStatus: 403,
           tenantId,
-          projectRef: CANONICAL_PROJECT_REF,
+          projectRef: activeProject.projectRef,
+          projectName: activeProject.projectName,
+          configValid: true,
           errorDetails: progErr.message,
           probeTimestamp,
         };
@@ -163,7 +260,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
           lastSuccessfulRead: null,
           httpStatus: 404,
           tenantId,
-          projectRef: CANONICAL_PROJECT_REF,
+          projectRef: activeProject.projectRef,
+          projectName: activeProject.projectName,
+          configValid: true,
           errorDetails: 'Required canonical table "programmes" not found in PostgreSQL schema.',
           probeTimestamp,
         };
@@ -176,7 +275,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
         lastSuccessfulRead: null,
         httpStatus: progStatus || 500,
         tenantId,
-        projectRef: CANONICAL_PROJECT_REF,
+        projectRef: activeProject.projectRef,
+        projectName: activeProject.projectName,
+        configValid: true,
         errorDetails: progErr.message,
         probeTimestamp,
       };
@@ -198,7 +299,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
         lastSuccessfulRead: new Date().toISOString(),
         httpStatus: 200,
         tenantId,
-        projectRef: CANONICAL_PROJECT_REF,
+        projectRef: activeProject.projectRef,
+        projectName: activeProject.projectName,
+        configValid: true,
         errorDetails: tableDiagnosticError,
         probeTimestamp,
       };
@@ -213,7 +316,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
       lastSuccessfulRead: new Date().toISOString(),
       httpStatus: 200,
       tenantId,
-      projectRef: CANONICAL_PROJECT_REF,
+      projectRef: activeProject.projectRef,
+      projectName: activeProject.projectName,
+      configValid: true,
       errorDetails: null,
       probeTimestamp,
     };
@@ -226,7 +331,9 @@ export async function runDatabaseHealthProbe(): Promise<DatabaseHealthDiagnostic
       lastSuccessfulRead: null,
       httpStatus: 0,
       tenantId: null,
-      projectRef: CANONICAL_PROJECT_REF,
+      projectRef: activeProject.projectRef,
+      projectName: activeProject.projectName,
+      configValid: true,
       errorDetails: err instanceof Error ? err.message : 'Network communication failure',
       probeTimestamp,
     };

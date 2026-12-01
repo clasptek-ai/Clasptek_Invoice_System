@@ -215,20 +215,34 @@ export function SupabaseDiagnosticModal({
               <div style={{ fontWeight: 800, color: '#0F172A', fontSize: '11.5px', textTransform: 'uppercase' }}>
                 1. Configuration &amp; Project
               </div>
-              <div>Supabase Project: <strong>Clasptek Enterprise</strong></div>
-              <div>Project Reference: <code style={{ color: '#2563EB', fontWeight: 700 }}>{diagnostic.projectRef}</code></div>
+              <div>
+                Supabase Project:{' '}
+                <strong>{diagnostic.projectName || 'Unresolved Project'}</strong>
+              </div>
+              <div>
+                Project Reference:{' '}
+                <code style={{ color: diagnostic.configValid === false ? '#DC2626' : '#2563EB', fontWeight: 700 }}>
+                  {diagnostic.projectRef}
+                </code>
+              </div>
               <div>
                 REST Endpoint:{' '}
                 <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: '11px', color: '#64748B' }}>
-                  https://{diagnostic.projectRef}.supabase.co/rest/v1
+                  {diagnostic.configValid !== false &&
+                  diagnostic.projectRef &&
+                  !['unconfigured', 'invalid', 'unknown'].includes(diagnostic.projectRef)
+                    ? `https://${diagnostic.projectRef}.supabase.co/rest/v1`
+                    : 'Unavailable (configuration invalid or unconfigured)'}
                 </span>
               </div>
               <div>
-                Public Anon Key: <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: '11px' }}>eyJhbGciOi...[Masked]</span>
+                Public Anon Key: <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: '11px' }}>[Masked]</span>
               </div>
               <div>
                 Config Status:{' '}
-                <strong style={{ color: '#16A34A' }}>✔ VALID &amp; VERIFIED</strong>
+                <strong style={{ color: diagnostic.configValid === false ? '#DC2626' : '#16A34A' }}>
+                  {diagnostic.configValid === false ? '✖ INVALID / UNCONFIGURED' : '✔ VALID & VERIFIED'}
+                </strong>
               </div>
             </div>
 

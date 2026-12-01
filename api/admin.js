@@ -15,63 +15,59 @@
 
 const https = require('https');
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
+const {
+  resolveSupabaseConfig,
+  validateSupabaseUrlGuard
+} = require('./_lib/google-oauth-config');
 
+/**
+ * AUTH-46D-02: Authoritative, fail-closed Supabase credential resolution
+ * reusing the established project isolation guard (api/_lib/google-oauth-config.js).
+ *
+ * - Rejects production (logaawoigfxnisimfatf) in Preview/Staging/unverified environments.
+ * - Rejects staging (dwhjoiebzwnjdpcvcwvs) in Production environment.
+ * - Rejects missing/malformed URLs, conflicting URL aliases, and conflicting service keys.
+ * - Never echoes credentials or secret keys in errors.
+ */
 function resolveCredentials() {
-  const hasSecretKeyInEnv = process.env.SUPABASE_SECRET_KEY !== undefined;
-  const hasServiceRoleKeyInEnv = process.env.SUPABASE_SERVICE_ROLE_KEY !== undefined;
-  const hasKeyInProcess = hasSecretKeyInEnv || hasServiceRoleKeyInEnv;
+  const { supabaseUrl, secretKey } = resolveSupabaseConfig();
+  const validatedUrl = validateSupabaseUrlGuard(supabaseUrl, 'SUPABASE_URL');
+  const trimmedKey = (secretKey || '').trim();
 
-  let secretKey = '';
-  if (hasSecretKeyInEnv) {
-    secretKey = (process.env.SUPABASE_SECRET_KEY || '').trim();
-  } else if (hasServiceRoleKeyInEnv) {
-    secretKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!trimmedKey) {
+    throw new Error(
+      'SUPABASE_CONFIG_ERROR: Administrative service key is missing. ' +
+      'Configure SUPABASE_SERVICE_ROLE_KEY or SUPABASE_SECRET_KEY in server environment.'
+    );
   }
 
-  const hasPrimaryUrlInEnv = process.env.SUPABASE_URL !== undefined;
-  const hasNextUrlInEnv = process.env.NEXT_PUBLIC_SUPABASE_URL !== undefined;
-  const hasUrlInProcess = hasPrimaryUrlInEnv || hasNextUrlInEnv;
+  return {
+    secretKey: trimmedKey,
+    supabaseUrl: validatedUrl.replace(/\/+$/, '')
+  };
+}
 
-  let supabaseUrl = '';
-  if (hasPrimaryUrlInEnv) {
-    supabaseUrl = (process.env.SUPABASE_URL || '').trim();
-  } else if (hasNextUrlInEnv) {
-    supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+function resolveGuardedCredentialsOrRespond(res) {
+  try {
+    return resolveCredentials();
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : '';
+    let errorCode = 'SUPABASE_CONFIG_ERROR';
+    let safeMessage = 'Server configuration error: Supabase environment configuration is invalid or unavailable.';
+
+    if (rawMsg.includes('SUPABASE_QUARANTINE_VIOLATION')) {
+      errorCode = 'SUPABASE_QUARANTINE_VIOLATION';
+      safeMessage = 'Server configuration error: Supabase project violates deployment environment isolation policy.';
+    } else if (rawMsg.includes('SUPABASE_CONFIG_CONFLICT')) {
+      errorCode = 'SUPABASE_CONFIG_CONFLICT';
+      safeMessage = 'Server configuration error: Conflicting Supabase environment configuration detected.';
+    }
+
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: errorCode, message: safeMessage }));
+    return null;
   }
-
-  // Fallback to local .env.local ONLY for genuinely absent variables in local development
-  if (!hasKeyInProcess || !hasUrlInProcess) {
-    try {
-      const envPath = path.join(process.cwd(), '.env.local');
-      if (fs.existsSync(envPath)) {
-        const envContent = fs.readFileSync(envPath, 'utf8');
-        envContent.split(/\r?\n/).forEach(line => {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith('#')) return;
-
-          if (!hasKeyInProcess && !secretKey) {
-            if (trimmed.startsWith('SUPABASE_SECRET_KEY=')) {
-              secretKey = trimmed.slice('SUPABASE_SECRET_KEY='.length).trim().replace(/^['"]|['"]$/g, '');
-            } else if (trimmed.startsWith('SUPABASE_SERVICE_ROLE_KEY=')) {
-              secretKey = trimmed.slice('SUPABASE_SERVICE_ROLE_KEY='.length).trim().replace(/^['"]|['"]$/g, '');
-            }
-          }
-
-          if (!hasUrlInProcess && !supabaseUrl) {
-            if (trimmed.startsWith('SUPABASE_URL=')) {
-              supabaseUrl = trimmed.slice('SUPABASE_URL='.length).trim().replace(/^['"]|['"]$/g, '');
-            } else if (trimmed.startsWith('NEXT_PUBLIC_SUPABASE_URL=')) {
-              supabaseUrl = trimmed.slice('NEXT_PUBLIC_SUPABASE_URL='.length).trim().replace(/^['"]|['"]$/g, '');
-            }
-          }
-        });
-      }
-    } catch (_) {}
-  }
-
-  return { secretKey: secretKey.trim(), supabaseUrl: supabaseUrl.trim().replace(/\/+$/, '') };
 }
 
 function httpsRequest(url, options = {}, payload = null) {
@@ -244,12 +240,9 @@ async function allocateAuthoritativePersonnelId(supabaseUrl, secretKey, tenantId
  * -------------------------------------------------------------
  */
 async function handleProvisionUser(req, res, body) {
-  const { secretKey, supabaseUrl } = resolveCredentials();
-  if (!secretKey || !supabaseUrl) {
-    res.statusCode = 500;
-    res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: 'Server configuration error: administrative credentials or Supabase URL unavailable.' }));
-  }
+  const creds = resolveGuardedCredentialsOrRespond(res);
+  if (!creds) return;
+  const { secretKey, supabaseUrl } = creds;
 
   const authHeader = req.headers['authorization'] || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -570,12 +563,9 @@ async function handleProvisionUser(req, res, body) {
  * -------------------------------------------------------------
  */
 async function handleDeletePersonnel(req, res, body) {
-  const { secretKey, supabaseUrl } = resolveCredentials();
-  if (!secretKey || !supabaseUrl) {
-    res.statusCode = 500;
-    res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: 'Server configuration error: administrative credentials or Supabase URL unavailable.' }));
-  }
+  const creds = resolveGuardedCredentialsOrRespond(res);
+  if (!creds) return;
+  const { secretKey, supabaseUrl } = creds;
 
   const authHeader = req.headers['authorization'] || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -933,12 +923,9 @@ function verifyHmacSig(signature, secret, headers, body) {
  * -------------------------------------------------------------
  */
 async function handleGoogleFormsIntake(req, res, body) {
-  const { secretKey, supabaseUrl } = resolveCredentials();
-  if (!secretKey || !supabaseUrl) {
-    res.statusCode = 500;
-    res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: 'Server configuration error: administrative credentials or Supabase URL unavailable.' }));
-  }
+  const creds = resolveGuardedCredentialsOrRespond(res);
+  if (!creds) return;
+  const { secretKey, supabaseUrl } = creds;
 
   // 1. Dual Authentication Gate (Automated Server-to-Server Webhook vs Authenticated Staff)
   const webhookSecret = process.env.CLASPTEK_INTAKE_WEBHOOK_SECRET || process.env.CLASPTEK_WEBHOOK_SECRET || '';

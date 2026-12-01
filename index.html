@@ -3,10 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <!-- Authoritative Supabase Production Public Configuration -->
-  <meta name="supabase-endpoint" content="https://logaawoigfxnisimfatf.supabase.co" />
-  <meta name="supabase-publishable-key" content="sb_publishable_VbAnvwhA28SV_PmLcEiTdg_12cc7Or9" />
-  <meta name="supabase-anon-key" content="sb_publishable_VbAnvwhA28SV_PmLcEiTdg_12cc7Or9" />
+  <!-- AUTH-46F: Fail-closed Supabase public configuration (no hardcoded production URL or key) -->
+  <meta name="supabase-endpoint" content="" />
+  <meta name="supabase-publishable-key" content="" />
+  <meta name="supabase-anon-key" content="" />
+  <script src="/runtime-config.js"></script>
   <title>Clasptek Portal</title>
   <link rel="icon" type="image/png" href="assets/clasptek_logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -2846,10 +2847,10 @@ let state = {
   expenseCategories: {},
   counters: { invoice: 11092041, receipt: 20001, enquiry: 1001, student: 101, enrolment: 1001, payslip: 30001, application: 100001 },
   supabase: {
-    endpoint: 'https://logaawoigfxnisimfatf.supabase.co/rest/v1/',
+    endpoint: '',
     anonKey: '',
-    status: 'fallback',
-    persistenceMode: 'SECONDARY_FALLBACK',
+    status: 'unconfigured',
+    persistenceMode: 'UNCONFIGURED',
     lastSuccessfulRead: null,
     lastSuccessfulWrite: null,
     lastError: null,
@@ -3014,11 +3015,11 @@ async function runConcurrentBatch(tasks, limit = SUPABASE_QUERY_CONCURRENCY) {
 
 const supabaseClient = {
   getEndpoint() {
-    let ep = (state.supabase && state.supabase.endpoint) ? state.supabase.endpoint.trim() : '';
-    if (!ep) {
-      const config = resolveSupabaseConfiguration();
-      ep = config.supabaseUrl || '';
+    const config = resolveSupabaseConfiguration();
+    if (!config || !config.isValid || !config.isConfigured || !config.supabaseUrl) {
+      return '';
     }
+    let ep = String(config.supabaseUrl).trim();
     if (!ep) return '';
     // Strip trailing slashes first
     ep = ep.replace(/\/+$/, '');
@@ -3029,11 +3030,7 @@ const supabaseClient = {
     return `${ep}/`;
   },
   getBaseUrl() {
-    let ep = (state.supabase && state.supabase.endpoint) ? state.supabase.endpoint.trim() : '';
-    if (!ep) {
-      const config = resolveSupabaseConfiguration();
-      ep = config.supabaseUrl || '';
-    }
+    const ep = this.getEndpoint();
     if (!ep) return '';
     return ep.replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
   },
@@ -3043,11 +3040,11 @@ const supabaseClient = {
     return `${base}/auth/v1/`;
   },
   getAnonKey() {
-    let k = (state.supabase && state.supabase.anonKey) ? state.supabase.anonKey.trim() : '';
-    if (!k) {
-      const config = resolveSupabaseConfiguration();
-      k = config.supabaseAnonKey || '';
+    const config = resolveSupabaseConfiguration();
+    if (!config || !config.isValid || !config.isConfigured || !config.supabaseAnonKey) {
+      return '';
     }
+    let k = String(config.supabaseAnonKey).trim();
     // Remove surrounding quotes if user copied key with quotes
     if ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'"))) {
       k = k.slice(1, -1).trim();
@@ -3055,6 +3052,10 @@ const supabaseClient = {
     return k;
   },
   isConfigured() {
+    const config = resolveSupabaseConfiguration();
+    if (!config || !config.isValid || !config.isConfigured) {
+      return false;
+    }
     const ep = this.getEndpoint();
     const key = this.getAnonKey();
     return Boolean(ep && key && key.length > 5);
@@ -4058,9 +4059,13 @@ const supabaseAuth = supabaseClient.auth;
 // ----------------------------------------------------
 // EXPLICIT SUPABASE CONFIGURATION, CREDENTIAL VALIDATION & CONNECTIVITY PROBE ENGINE
 // ----------------------------------------------------
-const CANONICAL_SUPABASE_PROJECT_REF = 'logaawoigfxnisimfatf';
-const CANONICAL_SUPABASE_REST_ENDPOINT = 'https://logaawoigfxnisimfatf.supabase.co/rest/v1/';
-const CANONICAL_SUPABASE_BASE_URL = 'https://logaawoigfxnisimfatf.supabase.co';
+// AUTH-46F: Authorized project refs for environment-isolated validation only.
+// Hardcoded production URL/endpoint fallbacks are strictly prohibited.
+const AUTHORIZED_PRODUCTION_PROJECT_REF = 'logaawoigfxnisimfatf';
+const AUTHORIZED_STAGING_PROJECT_REF = 'dwhjoiebzwnjdpcvcwvs';
+const CANONICAL_SUPABASE_PROJECT_REF = '';
+const CANONICAL_SUPABASE_REST_ENDPOINT = '';
+const CANONICAL_SUPABASE_BASE_URL = '';
 
 function maskSecretKey(key) {
   if (!key || typeof key !== 'string') return 'NOT CONFIGURED';
@@ -4069,7 +4074,7 @@ function maskSecretKey(key) {
   return `${trimmed.slice(0, 8)}...****...${trimmed.slice(-4)}`;
 }
 
-function validateSupabasePublicKey(key, expectedProjectRef = CANONICAL_SUPABASE_PROJECT_REF) {
+function validateSupabasePublicKey(key, expectedProjectRef = '') {
   if (!key || typeof key !== 'string' || !key.trim()) {
     return {
       present: false,
@@ -4093,7 +4098,16 @@ function validateSupabasePublicKey(key, expectedProjectRef = CANONICAL_SUPABASE_
   const maskedKey = maskSecretKey(cleaned);
 
   // Check for forbidden server-side secrets
-  if (cleaned.startsWith('sbp_') || cleaned.startsWith('sb_secret_') || cleaned.includes('postgres' + '://') || cleaned.startsWith('sk_') || cleaned.startsWith('secret_')) {
+  if (
+    cleaned.startsWith('sbp_') ||
+    cleaned.startsWith('sb_secret_') ||
+    cleaned.includes('service_role') ||
+    cleaned.includes('postgres' + '://') ||
+    cleaned.includes('postgresql' + '://') ||
+    cleaned.includes('password=') ||
+    cleaned.startsWith('sk_') ||
+    cleaned.startsWith('secret_')
+  ) {
     return {
       present: true,
       nonEmpty: true,
@@ -4143,7 +4157,7 @@ function validateSupabasePublicKey(key, expectedProjectRef = CANONICAL_SUPABASE_
           if (payload.role === 'service_role') {
             isServiceRole = true;
           }
-          if (payload.ref && payload.ref !== expectedProjectRef) {
+          if (expectedProjectRef && payload.ref && payload.ref !== expectedProjectRef) {
             isExpectedProject = false;
           }
           if (payload.exp && (payload.exp * 1000) < Date.now()) {
@@ -4215,352 +4229,458 @@ function validateSupabasePublicKey(key, expectedProjectRef = CANONICAL_SUPABASE_
   };
 }
 
-function resolveSupabaseConfiguration() {
-  let supabaseUrl = '';
-  let supabaseAnonKey = '';
-  let configurationSource = 'APPLICATION_CONFIG';
+/**
+ * AUTH-46F: Strict URL parser and project-reference extractor mirroring
+ * lib/supabase/project-guard.ts (https-only, no credentials, no custom ports,
+ * strict <ref>.supabase.co hostname).
+ */
+function extractLegacyAuthorizedSupabaseTarget(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
 
-  // 1. Production-injected public configuration (Window / Environment)
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_) {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.port && parsed.port !== '443') return null;
+
+  const hostname = parsed.hostname.toLowerCase();
+  const match = hostname.match(/^([a-z0-9][a-z0-9-]*)\.supabase\.co$/);
+  if (!match) return null;
+
+  const ref = match[1];
+  if (!ref || ref.length < 10 || !/^[a-z0-9]+$/.test(ref)) return null;
+
+  const baseUrl = `https://${ref}.supabase.co`;
+  return {
+    ref,
+    baseUrl,
+    restEndpoint: `${baseUrl}/rest/v1/`
+  };
+}
+
+function makeFailClosedSupabaseConfig(guardErrorCode, guardErrorMessage, configurationSource = 'UNCONFIGURED', extra = {}) {
+  const keyValidation = extra.keyValidation || validateSupabasePublicKey('', '');
+  return {
+    supabaseUrl: '',
+    supabaseAnonKey: '',
+    endpoint: '',
+    baseUrl: '',
+    anonKey: '',
+    hasEndpoint: false,
+    hasKey: false,
+    key: '',
+    isConfigured: false,
+    projectRef: extra.projectRef || 'unconfigured',
+    projectEnvironment: null,
+    configurationSource,
+    isValid: false,
+    isExpectedProject: false,
+    disabled: Boolean(extra.disabled),
+    secretDetected: Boolean(extra.secretDetected),
+    guardErrorCode,
+    guardErrorMessage,
+    keyValidation
+  };
+}
+
+function collectAliasedValueWithConflictCheck(values, normalizeFn) {
+  const present = [];
+  for (const raw of values) {
+    if (typeof raw === 'string' && raw.trim()) {
+      present.push(raw.trim());
+    }
+  }
+  if (present.length === 0) return { value: '', conflict: false };
+  const firstNorm = normalizeFn ? normalizeFn(present[0]) : present[0];
+  for (let i = 1; i < present.length; i++) {
+    const nextNorm = normalizeFn ? normalizeFn(present[i]) : present[i];
+    if (!firstNorm || !nextNorm || firstNorm !== nextNorm) {
+      return { value: '', conflict: true };
+    }
+  }
+  return { value: present[0], conflict: false };
+}
+
+function resolveSupabaseConfiguration() {
+  // 0. Explicit Fail-Closed Runtime Stub Check (HIGHEST PRIORITY — never fall through)
   if (typeof window !== 'undefined' && window.__CLASPTEK_ENV__) {
-    const envUrl = window.__CLASPTEK_ENV__.SUPABASE_URL || window.__CLASPTEK_ENV__.NEXT_PUBLIC_SUPABASE_URL || window.__CLASPTEK_ENV__.VITE_SUPABASE_URL;
-    const envKey = window.__CLASPTEK_ENV__.SUPABASE_PUBLISHABLE_KEY ||
-      window.__CLASPTEK_ENV__.Publishable_key ||
-      window.__CLASPTEK_ENV__.publishable_key ||
-      window.__CLASPTEK_ENV__.PUBLISHABLE_KEY ||
-      window.__CLASPTEK_ENV__.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-      window.__CLASPTEK_ENV__.NEXT_PUBLIC_PUBLISHABLE_KEY ||
-      window.__CLASPTEK_ENV__.SUPABASE_ANON_KEY ||
-      window.__CLASPTEK_ENV__.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      window.__CLASPTEK_ENV__.VITE_SUPABASE_ANON_KEY;
-    if (envUrl || envKey) {
-      supabaseUrl = (envUrl || '').trim();
-      supabaseAnonKey = (envKey || '').trim();
-      configurationSource = 'ENVIRONMENT';
+    const envObj = window.__CLASPTEK_ENV__;
+    const envStatus = String(envObj.CONFIG_STATUS || '').trim().toUpperCase();
+    if (envObj.LEGACY_STATIC_SUPABASE_DISABLED === true || envStatus === 'UNCONFIGURED_FAIL_CLOSED') {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_LEGACY_DISABLED',
+        'Legacy static Supabase configuration is disabled (fail-closed).',
+        'FAIL_CLOSED_STUB',
+        { disabled: true, projectRef: 'unconfigured' }
+      );
     }
   }
 
-  // 2. HTML META configuration
-  if (!supabaseUrl && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
-    const metaEndpoint = document.querySelector('meta[name="supabase-endpoint"]');
-    const epContent = metaEndpoint && metaEndpoint.content ? metaEndpoint.content.trim() : '';
+  if (typeof window !== 'undefined' && window.__CLASPTEK_RUNTIME_CONFIG__) {
+    const rtObj = window.__CLASPTEK_RUNTIME_CONFIG__;
+    const rtStatus = String(rtObj.CONFIG_STATUS || '').trim().toUpperCase();
+    if (rtObj.LEGACY_STATIC_SUPABASE_DISABLED === true || rtStatus === 'UNCONFIGURED_FAIL_CLOSED') {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_LEGACY_DISABLED',
+        'Legacy runtime Supabase configuration is disabled (fail-closed).',
+        'FAIL_CLOSED_STUB',
+        { disabled: true, projectRef: 'unconfigured' }
+      );
+    }
+  }
 
-    const keySelectors = [
-      'meta[name="supabase-publishable-key"]',
-      'meta[name="Publishable_key"]',
-      'meta[name="publishable_key"]',
-      'meta[name="PUBLISHABLE_KEY"]',
-      'meta[name="NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"]',
-      'meta[name="NEXT_PUBLIC_PUBLISHABLE_KEY"]',
-      'meta[name="supabase-anon-key"]',
-      'meta[name="NEXT_PUBLIC_SUPABASE_ANON_KEY"]'
-    ];
+  const normalizeUrlForConflict = (u) => {
+    const parsed = extractLegacyAuthorizedSupabaseTarget(u);
+    return parsed ? parsed.baseUrl : `RAW:${String(u).trim().replace(/\/+$/, '').toLowerCase()}`;
+  };
 
-    let keyContent = '';
-    for (const sel of keySelectors) {
+  const normalizeKeyForConflict = (k) => {
+    let cleaned = String(k || '').trim();
+    if ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))) {
+      cleaned = cleaned.slice(1, -1).trim();
+    }
+    return cleaned;
+  };
+
+  // 1. Collect explicit configuration from approved sources only (ZERO localStorage or hardcoded fallback)
+  const sources = [];
+  const rawEnvMarkers = [];
+
+  if (typeof window !== 'undefined' && window.__CLASPTEK_ENV__) {
+    const e = window.__CLASPTEK_ENV__;
+    const urlRes = collectAliasedValueWithConflictCheck(
+      [e.SUPABASE_URL, e.NEXT_PUBLIC_SUPABASE_URL, e.VITE_SUPABASE_URL],
+      normalizeUrlForConflict
+    );
+    const keyRes = collectAliasedValueWithConflictCheck(
+      [
+        e.SUPABASE_PUBLISHABLE_KEY,
+        e.Publishable_key,
+        e.publishable_key,
+        e.PUBLISHABLE_KEY,
+        e.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+        e.NEXT_PUBLIC_PUBLISHABLE_KEY,
+        e.SUPABASE_ANON_KEY,
+        e.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+        e.VITE_SUPABASE_ANON_KEY
+      ],
+      normalizeKeyForConflict
+    );
+    if (urlRes.conflict || keyRes.conflict) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_CONFIG_CONFLICT',
+        'Conflicting Supabase configuration aliases detected in window.__CLASPTEK_ENV__.',
+        'ENVIRONMENT',
+        { projectRef: 'invalid' }
+      );
+    }
+    for (const m of [e.VERCEL_ENV, e.CLASPTEK_ENV, e.NEXT_PUBLIC_VERCEL_ENV, e.NEXT_PUBLIC_CLASPTEK_ENV, e.DEPLOYMENT_ENV]) {
+      if (typeof m === 'string' && m.trim()) rawEnvMarkers.push(m.trim().toLowerCase());
+    }
+    if (urlRes.value || keyRes.value) {
+      sources.push({ name: 'ENVIRONMENT', url: urlRes.value, key: normalizeKeyForConflict(keyRes.value) });
+    }
+  }
+
+  if (typeof window !== 'undefined' && window.__CLASPTEK_RUNTIME_CONFIG__) {
+    const r = window.__CLASPTEK_RUNTIME_CONFIG__;
+    const urlRes = collectAliasedValueWithConflictCheck(
+      [r.SUPABASE_URL, r.NEXT_PUBLIC_SUPABASE_URL, r.endpoint],
+      normalizeUrlForConflict
+    );
+    const keyRes = collectAliasedValueWithConflictCheck(
+      [
+        r.SUPABASE_PUBLISHABLE_KEY,
+        r.Publishable_key,
+        r.publishable_key,
+        r.PUBLISHABLE_KEY,
+        r.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+        r.NEXT_PUBLIC_PUBLISHABLE_KEY,
+        r.SUPABASE_ANON_KEY,
+        r.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+        r.anonKey
+      ],
+      normalizeKeyForConflict
+    );
+    if (urlRes.conflict || keyRes.conflict) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_CONFIG_CONFLICT',
+        'Conflicting Supabase configuration aliases detected in window.__CLASPTEK_RUNTIME_CONFIG__.',
+        'RUNTIME_CONFIG',
+        { projectRef: 'invalid' }
+      );
+    }
+    for (const m of [r.VERCEL_ENV, r.CLASPTEK_ENV, r.NEXT_PUBLIC_VERCEL_ENV, r.NEXT_PUBLIC_CLASPTEK_ENV, r.DEPLOYMENT_ENV]) {
+      if (typeof m === 'string' && m.trim()) rawEnvMarkers.push(m.trim().toLowerCase());
+    }
+    if (urlRes.value || keyRes.value) {
+      sources.push({ name: 'RUNTIME_CONFIG', url: urlRes.value, key: normalizeKeyForConflict(keyRes.value) });
+    }
+  }
+
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const readMeta = (sel) => {
       try {
         const el = document.querySelector(sel);
-        if (el && el.content && el.content.trim().length > 0) {
-          keyContent = el.content.trim();
-          break;
-        }
-      } catch (_) {}
-    }
-
-    if (epContent || keyContent) {
-      supabaseUrl = epContent;
-      supabaseAnonKey = keyContent;
-      configurationSource = 'META';
-    }
-  }
-
-  // 3. Runtime configuration (Window runtime config / State / LocalStorage)
-  if (!supabaseUrl || !supabaseAnonKey) {
-    let runtimeEp = '';
-    let runtimeKey = '';
-    if (typeof window !== 'undefined' && window.__CLASPTEK_RUNTIME_CONFIG__) {
-      runtimeEp = window.__CLASPTEK_RUNTIME_CONFIG__.SUPABASE_URL || window.__CLASPTEK_RUNTIME_CONFIG__.NEXT_PUBLIC_SUPABASE_URL || window.__CLASPTEK_RUNTIME_CONFIG__.endpoint || '';
-      runtimeKey = window.__CLASPTEK_RUNTIME_CONFIG__.SUPABASE_PUBLISHABLE_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.Publishable_key ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.publishable_key ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.PUBLISHABLE_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.NEXT_PUBLIC_PUBLISHABLE_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.SUPABASE_ANON_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.anonKey || '';
-    }
-    const stateUrl = (state.supabase && state.supabase.endpoint) ? state.supabase.endpoint.trim() : '';
-    const stateKey = (state.supabase && state.supabase.anonKey) ? state.supabase.anonKey.trim() : '';
-    const resolvedEp = runtimeEp.trim() || stateUrl;
-    const resolvedKey = runtimeKey.trim() || stateKey;
-    if (resolvedEp || resolvedKey) {
-      supabaseUrl = resolvedEp || supabaseUrl;
-      supabaseAnonKey = resolvedKey || supabaseAnonKey;
-      configurationSource = (state.supabase && state.supabase.configSource) ? state.supabase.configSource : 'LOCAL_STORAGE';
-    }
-  }
-
-  // 4. Local development configuration (Node / test runner process.env)
-  if ((!supabaseUrl || !supabaseAnonKey) && typeof process !== 'undefined' && process.env) {
-    const devUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-    const devKey = process.env.SUPABASE_PUBLISHABLE_KEY ||
-      process.env.Publishable_key ||
-      process.env.publishable_key ||
-      process.env.PUBLISHABLE_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-      process.env.NEXT_PUBLIC_PUBLISHABLE_KEY ||
-      process.env.SUPABASE_ANON_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      process.env.VITE_SUPABASE_ANON_KEY;
-    if (devUrl || devKey) {
-      supabaseUrl = supabaseUrl || (devUrl || '').trim();
-      supabaseAnonKey = supabaseAnonKey || (devKey || '').trim();
-      if (configurationSource === 'APPLICATION_CONFIG') configurationSource = 'ENVIRONMENT';
-    }
-  }
-
-  // 5. Default Application Fallback
-  if (!supabaseUrl) {
-    supabaseUrl = CANONICAL_SUPABASE_REST_ENDPOINT;
-    if (configurationSource !== 'ENVIRONMENT' && configurationSource !== 'META' && configurationSource !== 'LOCAL_STORAGE') {
-      configurationSource = 'APPLICATION_CONFIG';
-    }
-  }
-
-  // Normalize endpoint URL
-  supabaseUrl = supabaseUrl.replace(/\/+$/, '');
-  if (!supabaseUrl.endsWith('/rest/v1')) {
-    supabaseUrl = `${supabaseUrl}/rest/v1`;
-  }
-  supabaseUrl = `${supabaseUrl}/`;
-
-  // Extract Project Reference
-  let projectRef = '';
-  const urlMatch = supabaseUrl.match(/https:\/\/([^.]+)\.supabase\.co/i);
-  if (urlMatch) {
-    projectRef = urlMatch[1];
-  } else {
-    try {
-      const parsed = (typeof URL !== 'undefined') ? new URL(supabaseUrl) : null;
-      if (parsed) {
-        const hostParts = parsed.hostname.split('.');
-        if (hostParts.length >= 3 && parsed.hostname.endsWith('supabase.co')) {
-          projectRef = hostParts[0];
-        }
+        return el && el.content ? el.content.trim() : '';
+      } catch (_) {
+        return '';
       }
-    } catch (_) {
-      projectRef = '';
+    };
+    const metaUrl = readMeta('meta[name="supabase-endpoint"]');
+    const metaKeyRes = collectAliasedValueWithConflictCheck(
+      [
+        readMeta('meta[name="supabase-publishable-key"]'),
+        readMeta('meta[name="Publishable_key"]'),
+        readMeta('meta[name="publishable_key"]'),
+        readMeta('meta[name="PUBLISHABLE_KEY"]'),
+        readMeta('meta[name="NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"]'),
+        readMeta('meta[name="NEXT_PUBLIC_PUBLISHABLE_KEY"]'),
+        readMeta('meta[name="supabase-anon-key"]'),
+        readMeta('meta[name="NEXT_PUBLIC_SUPABASE_ANON_KEY"]')
+      ],
+      normalizeKeyForConflict
+    );
+    if (metaKeyRes.conflict) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_CONFIG_CONFLICT',
+        'Conflicting Supabase public key meta tags detected.',
+        'META',
+        { projectRef: 'invalid' }
+      );
+    }
+    for (const m of [readMeta('meta[name="clasptek-env"]'), readMeta('meta[name="vercel-env"]')]) {
+      if (m) rawEnvMarkers.push(m.toLowerCase());
+    }
+    if (metaUrl || metaKeyRes.value) {
+      sources.push({ name: 'META', url: metaUrl, key: normalizeKeyForConflict(metaKeyRes.value) });
     }
   }
 
-  const hasEndpoint = Boolean(supabaseUrl && supabaseUrl.length > 5);
-  const hasKey = Boolean(supabaseAnonKey && supabaseAnonKey.length > 5);
-  const isExpectedProject = projectRef === CANONICAL_SUPABASE_PROJECT_REF;
-  const keyValidation = validateSupabasePublicKey(supabaseAnonKey, CANONICAL_SUPABASE_PROJECT_REF);
-  const isValid = Boolean(isExpectedProject && keyValidation.isValid);
+  if (typeof process !== 'undefined' && process.env) {
+    const p = process.env;
+    const urlRes = collectAliasedValueWithConflictCheck(
+      [p.SUPABASE_URL, p.NEXT_PUBLIC_SUPABASE_URL, p.VITE_SUPABASE_URL],
+      normalizeUrlForConflict
+    );
+    const keyRes = collectAliasedValueWithConflictCheck(
+      [
+        p.SUPABASE_PUBLISHABLE_KEY,
+        p.Publishable_key,
+        p.publishable_key,
+        p.PUBLISHABLE_KEY,
+        p.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+        p.NEXT_PUBLIC_PUBLISHABLE_KEY,
+        p.SUPABASE_ANON_KEY,
+        p.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+        p.VITE_SUPABASE_ANON_KEY
+      ],
+      normalizeKeyForConflict
+    );
+    if (urlRes.conflict || keyRes.conflict) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_CONFIG_CONFLICT',
+        'Conflicting Supabase configuration aliases detected in process.env.',
+        'PROCESS_ENV',
+        { projectRef: 'invalid' }
+      );
+    }
+    for (const m of [p.VERCEL_ENV, p.CLASPTEK_ENV, p.NEXT_PUBLIC_VERCEL_ENV, p.NEXT_PUBLIC_CLASPTEK_ENV]) {
+      if (typeof m === 'string' && m.trim()) rawEnvMarkers.push(m.trim().toLowerCase());
+    }
+    if (urlRes.value || keyRes.value) {
+      sources.push({ name: 'PROCESS_ENV', url: urlRes.value, key: normalizeKeyForConflict(keyRes.value) });
+    }
+  }
+
+  // 2. Cross-source conflict check (fail closed if multiple sources disagree)
+  const nonEmptyUrls = sources.filter(s => s.url).map(s => s.url);
+  const nonEmptyKeys = sources.filter(s => s.key).map(s => s.key);
+  const mergedUrlRes = collectAliasedValueWithConflictCheck(nonEmptyUrls, normalizeUrlForConflict);
+  const mergedKeyRes = collectAliasedValueWithConflictCheck(nonEmptyKeys, normalizeKeyForConflict);
+
+  if (mergedUrlRes.conflict || mergedKeyRes.conflict) {
+    return makeFailClosedSupabaseConfig(
+      'SUPABASE_CONFIG_CONFLICT',
+      'Conflicting Supabase configuration detected across runtime sources.',
+      sources[0] ? sources[0].name : 'CONFLICT',
+      { projectRef: 'invalid' }
+    );
+  }
+
+  const chosenUrl = mergedUrlRes.value;
+  const chosenKey = mergedKeyRes.value;
+  const configurationSource = sources.length > 0 ? sources[0].name : 'UNCONFIGURED';
+
+  // 3. Fail closed when URL or key is missing (ZERO silent fallback to production)
+  if (!chosenUrl || !chosenKey) {
+    return makeFailClosedSupabaseConfig(
+      'SUPABASE_CONFIG_ERROR',
+      'Supabase runtime configuration is missing or incomplete.',
+      configurationSource,
+      { projectRef: 'unconfigured' }
+    );
+  }
+
+  // 4. Strict URL syntax & authorized project reference check
+  const parsedTarget = extractLegacyAuthorizedSupabaseTarget(chosenUrl);
+  if (!parsedTarget) {
+    return makeFailClosedSupabaseConfig(
+      'SUPABASE_CONFIG_ERROR',
+      'Supabase URL does not satisfy strict HTTPS project host requirements.',
+      configurationSource,
+      { projectRef: 'invalid' }
+    );
+  }
+
+  const projectRef = parsedTarget.ref;
+  if (projectRef !== AUTHORIZED_PRODUCTION_PROJECT_REF && projectRef !== AUTHORIZED_STAGING_PROJECT_REF) {
+    return makeFailClosedSupabaseConfig(
+      'SUPABASE_CONFIG_ERROR',
+      'Supabase URL references an unauthorized project.',
+      configurationSource,
+      { projectRef: 'invalid' }
+    );
+  }
+
+  // 5. Public key validation & secret/service-role rejection
+  const keyValidation = validateSupabasePublicKey(chosenKey, projectRef);
+  if (keyValidation.isServiceRole || keyValidation.isSecretKey) {
+    return makeFailClosedSupabaseConfig(
+      'SUPABASE_SECRET_KEY_FORBIDDEN',
+      'Secret or service-role key detected in browser configuration.',
+      configurationSource,
+      { projectRef: 'invalid', secretDetected: true, keyValidation }
+    );
+  }
+  if (!keyValidation.isValid) {
+    return makeFailClosedSupabaseConfig(
+      'SUPABASE_CONFIG_ERROR',
+      keyValidation.failureReason || 'Invalid Supabase public key.',
+      configurationSource,
+      { projectRef: 'invalid', keyValidation }
+    );
+  }
+
+  // 6. Environment Isolation Guard (mirrors lib/supabase/project-guard.ts; NEVER trusts browser hostname)
+  const hasProdMarker = rawEnvMarkers.includes('production');
+  const hasPreviewOrStagingMarker = rawEnvMarkers.includes('preview') || rawEnvMarkers.includes('staging');
+  const allowedMarkers = new Set(['production', 'preview', 'staging', 'development', 'test']);
+  const hasUnknownMarker = rawEnvMarkers.some(m => !allowedMarkers.has(m));
+
+  // Rule 1: Conflicting deployment markers fail closed immediately
+  if (hasProdMarker && hasPreviewOrStagingMarker) {
+    return makeFailClosedSupabaseConfig(
+      'SUPABASE_CONFIG_CONFLICT',
+      'Conflicting production and preview/staging environment markers detected.',
+      configurationSource,
+      { projectRef: 'invalid', keyValidation }
+    );
+  }
+
+  // Rule 2: Preview / Staging strictly quarantines production project
+  if (hasPreviewOrStagingMarker) {
+    if (projectRef === AUTHORIZED_PRODUCTION_PROJECT_REF) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_QUARANTINE_VIOLATION',
+        'Production Supabase project is strictly prohibited in Preview or Staging environments.',
+        configurationSource,
+        { projectRef: 'invalid', keyValidation }
+      );
+    }
+    if (projectRef !== AUTHORIZED_STAGING_PROJECT_REF) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_CONFIG_ERROR',
+        'Preview or Staging environment requires the designated staging Supabase project.',
+        configurationSource,
+        { projectRef: 'invalid', keyValidation }
+      );
+    }
+  } else if (hasProdMarker && !hasUnknownMarker) {
+    // Rule 3: Verified Production build must target authoritative production project only
+    if (projectRef === AUTHORIZED_STAGING_PROJECT_REF) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_CONFIG_CONFLICT',
+        'Staging Supabase project cannot be targeted in a Production environment.',
+        configurationSource,
+        { projectRef: 'invalid', keyValidation }
+      );
+    }
+  } else {
+    // Rule 4: Missing / unverified / unknown markers fail closed against production
+    if (projectRef === AUTHORIZED_PRODUCTION_PROJECT_REF) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_QUARANTINE_VIOLATION',
+        'Production Supabase project requires positively verified production deployment markers.',
+        configurationSource,
+        { projectRef: 'invalid', keyValidation }
+      );
+    }
+    if (hasUnknownMarker) {
+      return makeFailClosedSupabaseConfig(
+        'SUPABASE_CONFIG_ERROR',
+        'Unrecognized deployment environment marker detected.',
+        configurationSource,
+        { projectRef: 'invalid', keyValidation }
+      );
+    }
+  }
 
   return {
-    supabaseUrl,
-    supabaseAnonKey,
-    endpoint: supabaseUrl,
-    anonKey: supabaseAnonKey,
-    hasEndpoint,
-    hasKey,
-    key: supabaseAnonKey,
-    isConfigured: Boolean(supabaseUrl && supabaseAnonKey),
-    projectRef: projectRef || CANONICAL_SUPABASE_PROJECT_REF,
+    supabaseUrl: parsedTarget.restEndpoint,
+    supabaseAnonKey: chosenKey,
+    endpoint: parsedTarget.restEndpoint,
+    baseUrl: parsedTarget.baseUrl,
+    anonKey: chosenKey,
+    hasEndpoint: true,
+    hasKey: true,
+    key: chosenKey,
+    isConfigured: true,
+    projectRef,
+    projectEnvironment: projectRef === AUTHORIZED_PRODUCTION_PROJECT_REF ? 'production' : 'staging',
     configurationSource,
-    isValid,
-    isExpectedProject,
+    isValid: true,
+    isExpectedProject: true,
+    disabled: false,
+    secretDetected: false,
+    guardErrorCode: null,
+    guardErrorMessage: null,
     keyValidation
   };
 }
 
 /**
  * Authoritative Component 0 Diagnostic: resolveSupabaseProductionConfig()
- * Strictly credential-blind. Returns metadata only; never returns raw credentials.
+ * Strictly credential-blind. Delegates to fail-closed resolveSupabaseConfiguration().
  */
 function resolveSupabaseProductionConfig() {
-  let source = 'NONE';
-  let rawUrl = '';
-  let rawKey = '';
-
-  // 1. Production-injected public configuration
-  if (typeof window !== 'undefined' && window.__CLASPTEK_ENV__) {
-    const envUrl = window.__CLASPTEK_ENV__.SUPABASE_URL || window.__CLASPTEK_ENV__.NEXT_PUBLIC_SUPABASE_URL || window.__CLASPTEK_ENV__.VITE_SUPABASE_URL;
-    const envKey = window.__CLASPTEK_ENV__.SUPABASE_PUBLISHABLE_KEY ||
-      window.__CLASPTEK_ENV__.Publishable_key ||
-      window.__CLASPTEK_ENV__.publishable_key ||
-      window.__CLASPTEK_ENV__.PUBLISHABLE_KEY ||
-      window.__CLASPTEK_ENV__.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-      window.__CLASPTEK_ENV__.NEXT_PUBLIC_PUBLISHABLE_KEY ||
-      window.__CLASPTEK_ENV__.SUPABASE_ANON_KEY ||
-      window.__CLASPTEK_ENV__.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      window.__CLASPTEK_ENV__.VITE_SUPABASE_ANON_KEY;
-    if (envUrl || envKey) {
-      source = 'ENVIRONMENT';
-      rawUrl = (envUrl || '').trim();
-      rawKey = (envKey || '').trim();
-    }
-  }
-
-  // 2. HTML META configuration
-  if (source === 'NONE' && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
-    const metaEp = document.querySelector('meta[name="supabase-endpoint"]');
-    const epContent = metaEp && metaEp.content ? metaEp.content.trim() : '';
-
-    const keySelectors = [
-      'meta[name="supabase-publishable-key"]',
-      'meta[name="Publishable_key"]',
-      'meta[name="publishable_key"]',
-      'meta[name="PUBLISHABLE_KEY"]',
-      'meta[name="NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"]',
-      'meta[name="NEXT_PUBLIC_PUBLISHABLE_KEY"]',
-      'meta[name="supabase-anon-key"]',
-      'meta[name="NEXT_PUBLIC_SUPABASE_ANON_KEY"]'
-    ];
-
-    let keyContent = '';
-    for (const sel of keySelectors) {
-      try {
-        const el = document.querySelector(sel);
-        if (el && el.content && el.content.trim().length > 0) {
-          keyContent = el.content.trim();
-          break;
-        }
-      } catch (_) {}
-    }
-
-    if (epContent || keyContent) {
-      source = 'META';
-      rawUrl = epContent;
-      rawKey = keyContent;
-    }
-  }
-
-  // 3. Runtime configuration
-  if (source === 'NONE') {
-    let runtimeEp = '';
-    let runtimeKey = '';
-    if (typeof window !== 'undefined' && window.__CLASPTEK_RUNTIME_CONFIG__) {
-      runtimeEp = window.__CLASPTEK_RUNTIME_CONFIG__.SUPABASE_URL || window.__CLASPTEK_RUNTIME_CONFIG__.NEXT_PUBLIC_SUPABASE_URL || window.__CLASPTEK_RUNTIME_CONFIG__.endpoint || '';
-      runtimeKey = window.__CLASPTEK_RUNTIME_CONFIG__.SUPABASE_PUBLISHABLE_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.Publishable_key ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.publishable_key ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.PUBLISHABLE_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.NEXT_PUBLIC_PUBLISHABLE_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.SUPABASE_ANON_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-        window.__CLASPTEK_RUNTIME_CONFIG__.anonKey || '';
-    }
-    if (!runtimeEp && !runtimeKey && typeof state !== 'undefined' && state.supabase) {
-      runtimeEp = state.supabase.endpoint || '';
-      runtimeKey = state.supabase.anonKey || '';
-    }
-    if (runtimeEp.trim() || runtimeKey.trim()) {
-      source = 'RUNTIME_CONFIG';
-      rawUrl = runtimeEp.trim();
-      rawKey = runtimeKey.trim();
-    }
-  }
-
-  // 4. Local development configuration (Node / test runner / .env.local)
-  if (source === 'NONE' && typeof process !== 'undefined' && process.env) {
-    const devUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-    const devKey = process.env.SUPABASE_PUBLISHABLE_KEY ||
-      process.env.Publishable_key ||
-      process.env.publishable_key ||
-      process.env.PUBLISHABLE_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-      process.env.NEXT_PUBLIC_PUBLISHABLE_KEY ||
-      process.env.SUPABASE_ANON_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      process.env.VITE_SUPABASE_ANON_KEY;
-    if (devUrl || devKey) {
-      source = 'ENVIRONMENT';
-      rawUrl = (devUrl || '').trim();
-      rawKey = (devKey || '').trim();
-    }
-  }
-
-  // Clean rawKey from outer quotes
-  if ((rawKey.startsWith('"') && rawKey.endsWith('"')) || (rawKey.startsWith("'") && rawKey.endsWith("'"))) {
-    rawKey = rawKey.slice(1, -1).trim();
-  }
-
-  // Extract project ref
-  let projectRef = '';
-  const urlToCheck = rawUrl || (typeof CANONICAL_SUPABASE_REST_ENDPOINT !== 'undefined' ? CANONICAL_SUPABASE_REST_ENDPOINT : 'https://logaawoigfxnisimfatf.supabase.co/rest/v1/');
-  const urlMatch = urlToCheck.match(/https:\/\/([^.]+)\.supabase\.co/i);
-  if (urlMatch) {
-    projectRef = urlMatch[1];
-  } else {
-    projectRef = CANONICAL_SUPABASE_PROJECT_REF;
-  }
-
-  let secretDetected = false;
+  const cfg = resolveSupabaseConfiguration();
   let publicKeyRole = 'unknown';
-  let keyRef = '';
-
-  if (Boolean(rawKey && rawKey.length > 5)) {
-    if (rawKey.startsWith('service_role') || rawKey.includes('service_role') || rawKey.startsWith('sbp_') || rawKey.includes('postgres' + '://') || rawKey.startsWith('sk_') || rawKey.startsWith('secret_') || rawKey.includes('password=')) {
-      secretDetected = true;
-    }
-
-    if (rawKey.startsWith('pk_') || rawKey.includes('publishable') || rawKey.startsWith('sb_pub_')) {
+  if (cfg.isValid && cfg.supabaseAnonKey) {
+    const k = cfg.supabaseAnonKey;
+    if (k.startsWith('pk_') || k.startsWith('sb_pub_') || k.startsWith('sb_publishable_') || k.includes('publishable')) {
       publicKeyRole = 'publishable';
-    }
-
-    if (rawKey.startsWith('eyJ') && rawKey.includes('.')) {
-      try {
-        const parts = rawKey.split('.');
-        if (parts.length >= 2) {
-          const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-          const jsonStr = typeof atob === 'function' ? atob(b64) : Buffer.from(b64, 'base64').toString('utf-8');
-          const payload = JSON.parse(jsonStr);
-          if (payload) {
-            if (payload.role === 'service_role') {
-              secretDetected = true;
-            } else if (payload.role === 'anon') {
-              publicKeyRole = 'anon';
-            } else if (payload.role === 'publishable') {
-              publicKeyRole = 'publishable';
-            }
-            if (payload.ref) {
-              keyRef = payload.ref;
-            }
-          }
-        }
-      } catch (_) {}
-    } else if (rawKey.includes('anon')) {
+    } else if (k.startsWith('eyJ') || k.includes('anon')) {
       publicKeyRole = 'anon';
-    } else if (rawKey.startsWith('pk_') || rawKey.includes('publishable') || rawKey.startsWith('sb_pub_')) {
-      publicKeyRole = 'publishable';
     }
   }
-
-  const urlConfigured = Boolean(rawUrl && rawUrl.length > 5 && rawUrl.includes('supabase.co'));
-  const publicKeyConfigured = Boolean(rawKey && rawKey.length > 5 && !secretDetected);
-
-  const expectedProject = (typeof CANONICAL_SUPABASE_PROJECT_REF !== 'undefined') ? CANONICAL_SUPABASE_PROJECT_REF : 'logaawoigfxnisimfatf';
-  let publicKeyProjectMatched = false;
-  if (publicKeyConfigured) {
-    if (keyRef) {
-      publicKeyProjectMatched = (keyRef === expectedProject);
-    } else if (projectRef === expectedProject && !secretDetected) {
-      publicKeyProjectMatched = true;
-    }
-  }
-
   return {
-    source,
-    urlConfigured,
-    projectRef: projectRef || expectedProject,
-    publicKeyConfigured,
-    publicKeyProjectMatched,
+    source: cfg.configurationSource || 'UNCONFIGURED',
+    urlConfigured: Boolean(cfg.isValid && cfg.hasEndpoint),
+    projectRef: cfg.projectRef || 'unconfigured',
+    publicKeyConfigured: Boolean(cfg.isValid && cfg.hasKey && !cfg.secretDetected),
+    publicKeyProjectMatched: Boolean(cfg.isValid && cfg.isExpectedProject),
     publicKeyRole,
-    secretDetected
+    secretDetected: Boolean(cfg.secretDetected),
+    disabled: Boolean(cfg.disabled),
+    guardErrorCode: cfg.guardErrorCode || null
   };
 }
 
@@ -4628,11 +4748,11 @@ async function getPhase14_8MigrationReadiness() {
   const authTruth = getProductionAuthenticationTruth();
 
   // 1. Production URL correct
-  gates.productionUrlCorrect = Boolean(config.endpoint && config.endpoint.includes('logaawoigfxnisimfatf.supabase.co'));
-  if (!gates.productionUrlCorrect) blockingReasons.push('Production Supabase URL mismatch');
+  gates.productionUrlCorrect = Boolean(config.isValid && config.endpoint && config.projectRef === AUTHORIZED_PRODUCTION_PROJECT_REF);
+  if (!gates.productionUrlCorrect) blockingReasons.push('Production Supabase URL mismatch or disabled');
 
   // 2. Project identity correct
-  gates.projectIdentityCorrect = config.projectRef === CANONICAL_SUPABASE_PROJECT_REF;
+  gates.projectIdentityCorrect = Boolean(config.isValid && config.projectRef === AUTHORIZED_PRODUCTION_PROJECT_REF);
   if (!gates.projectIdentityCorrect) blockingReasons.push('Project reference mismatch');
 
   // 3. Publishable key configured
@@ -4773,7 +4893,7 @@ function getProductionAuthenticationTruth() {
       const payload = JSON.parse(jsonStr);
       if (payload) {
         if (payload.exp && payload.exp * 1000 < Date.now()) expired = true;
-        if (payload.iss && payload.iss.includes(CANONICAL_SUPABASE_PROJECT_REF)) projectMatched = true;
+        if (payload.iss && config.projectRef && payload.iss.includes(config.projectRef)) projectMatched = true;
         if (payload.aud === 'authenticated') audienceAuth = true;
         if (payload.sub) userIdPresent = true;
       }
@@ -4790,9 +4910,9 @@ function getProductionAuthenticationTruth() {
   else if (pubKey.includes('anon') || pubKey.startsWith('eyJ')) credentialType = 'anon';
 
   return {
-    configured: Boolean(config.hasEndpoint && config.hasKey),
-    projectRef: config.projectRef || CANONICAL_SUPABASE_PROJECT_REF,
-    publicCredentialConfigured: Boolean(config.hasKey),
+    configured: Boolean(config.isValid && config.hasEndpoint && config.hasKey),
+    projectRef: config.projectRef || 'unconfigured',
+    publicCredentialConfigured: Boolean(config.isValid && config.hasKey),
     credentialType,
     sessionPresent: Boolean(auth.isAuthenticated || token),
     userAuthenticated: Boolean(auth.isAuthenticated),
@@ -4808,13 +4928,26 @@ function getProductionAuthenticationTruth() {
 
 /**
  * Component 2: Real PostgREST Authenticated Probe
- * Issues live HTTPS query using canonical Supabase client credentials.
+ * Issues live HTTPS query using validated Supabase client credentials only.
+ * AUTH-46F: Fails closed with zero network requests when configuration is disabled/invalid.
  */
 async function probeAuthenticatedPostgrest() {
-  await supabaseClient.ensureFreshSession();
   const config = resolveSupabaseConfiguration();
+  if (!config || !config.isValid || !config.isConfigured || !config.baseUrl) {
+    return {
+      networkReachable: false,
+      httpStatus: 0,
+      authenticated: false,
+      authorizationAccepted: false,
+      tableReachable: false,
+      rowsReturned: 0,
+      classification: 'CONFIG_ERROR',
+      error: (config && config.guardErrorMessage) || 'Supabase configuration is disabled or invalid.'
+    };
+  }
+  await supabaseClient.ensureFreshSession();
   const authTruth = getProductionAuthenticationTruth();
-  const endpoint = `${CANONICAL_SUPABASE_BASE_URL}/rest/v1/programmes?select=id&limit=1`;
+  const endpoint = `${config.baseUrl}/rest/v1/programmes?select=id&limit=1`;
   let headers = supabaseClient.getHeaders();
 
   const startTime = Date.now();
@@ -4961,17 +5094,17 @@ Action: ${recommendedAction}
 
 function validateSupabaseConfiguration() {
   const config = resolveSupabaseConfiguration();
-  const ep = (state.supabase && state.supabase.endpoint) ? state.supabase.endpoint.trim() : config.supabaseUrl;
-  const key = (state.supabase && state.supabase.anonKey) ? state.supabase.anonKey.trim() : config.supabaseAnonKey;
-  const keyVal = validateSupabasePublicKey(key, CANONICAL_SUPABASE_PROJECT_REF);
+  const ep = config.isValid ? config.supabaseUrl : '';
+  const key = config.isValid ? config.supabaseAnonKey : '';
+  const keyVal = config.keyValidation || validateSupabasePublicKey(key, config.projectRef || '');
 
   const hasEndpoint = Boolean(ep);
-  const isExpectedProject = ep.includes(CANONICAL_SUPABASE_PROJECT_REF);
+  const isExpectedProject = Boolean(config.isValid && config.isExpectedProject);
   const hasKey = Boolean(key);
   const isKeyMalformed = !keyVal.isFormatValid && !keyVal.isServiceRole;
-  const isServiceRole = keyVal.isServiceRole;
+  const isServiceRole = Boolean(keyVal.isServiceRole || config.secretDetected);
   const keyFingerprint = key.length >= 4 ? `****${key.slice(-4)}` : (key ? 'MALFORMED (Too Short)' : 'NONE');
-  const isValid = hasEndpoint && isExpectedProject && hasKey && !isKeyMalformed && !isServiceRole;
+  const isValid = Boolean(config.isValid && hasEndpoint && isExpectedProject && hasKey && !isKeyMalformed && !isServiceRole);
 
   return {
     isValid,
@@ -4983,8 +5116,11 @@ function validateSupabaseConfiguration() {
     isServiceRole,
     keyFingerprint,
     maskedKey: keyVal.maskedKey,
-    projectRef: config.projectRef,
+    projectRef: config.projectRef || 'unconfigured',
     configurationSource: config.configurationSource,
+    guardErrorCode: config.guardErrorCode || null,
+    guardErrorMessage: config.guardErrorMessage || null,
+    disabled: Boolean(config.disabled),
     authStatus: (state.auth && state.auth.isAuthenticated) ? DIAGNOSTIC_AUTH_STATE.CONNECTED : DIAGNOSTIC_AUTH_STATE.UNAUTHENTICATED,
     user: (state.auth && state.auth.user) ? state.auth.user.name : null,
     role: (state.auth && state.auth.user) ? state.auth.user.role : null
@@ -5017,10 +5153,10 @@ async function probeSupabaseConnectivity() {
     }
   };
 
-  // Step 0: Check Configuration
-  if (!config.isExpectedProject) {
-    result.classification = DIAGNOSTIC_CLASSIFICATION.PROJECT_MISMATCH;
-    result.diagnosticMessage = `CONFIG MISMATCH: Supabase endpoint does not point to authorized project (${CANONICAL_SUPABASE_PROJECT_REF}).`;
+  // Step 0: Check Configuration (fail closed before any network call)
+  if (!config || !config.isValid || !config.isConfigured || !config.baseUrl) {
+    result.classification = DIAGNOSTIC_CLASSIFICATION.CONFIG_ERROR;
+    result.diagnosticMessage = (config && config.guardErrorMessage) || 'Supabase runtime configuration is disabled, missing, or invalid.';
     return result;
   }
 
@@ -5034,6 +5170,11 @@ async function probeSupabaseConnectivity() {
 
   const baseUrl = supabaseClient.getBaseUrl();
   const restEndpoint = supabaseClient.getEndpoint();
+  if (!baseUrl || !restEndpoint) {
+    result.classification = DIAGNOSTIC_CLASSIFICATION.CONFIG_ERROR;
+    result.diagnosticMessage = 'Supabase runtime configuration is unavailable.';
+    return result;
+  }
 
   // Probe 1: Project Reachability
   try {
@@ -5277,7 +5418,7 @@ async function diagnosePhase15SchemaForensics() {
   const authTruth = getProductionAuthenticationTruth();
   const results = {
     evaluatedAt: new Date().toISOString(),
-    projectRef: config.projectRef || CANONICAL_SUPABASE_PROJECT_REF,
+    projectRef: config.projectRef || 'unconfigured',
     endpoint: config.endpoint,
     userAuthenticated: authTruth.userAuthenticated,
     totalTables: CANONICAL_27_PRODUCTION_TABLES.length,
@@ -5289,7 +5430,7 @@ async function diagnosePhase15SchemaForensics() {
     tables: {}
   };
 
-  if (!config.anonKey) {
+  if (!config.isValid || !config.isConfigured || !config.anonKey) {
     results.overallClassification = FORENSIC_SCHEMA_CLASSIFICATION.NOT_CERTIFIED;
     CANONICAL_27_PRODUCTION_TABLES.forEach(t => {
       results.tables[t] = {
@@ -5401,7 +5542,7 @@ async function diagnoseSupabaseProductionConnection() {
   const projectRefFromUrl = projectRefMatch ? projectRefMatch[1] : '';
 
   // Step 2: Project identity verification
-  const isExpectedProject = projectRefFromUrl === CANONICAL_SUPABASE_PROJECT_REF;
+  const isExpectedProject = Boolean(config.isValid && config.isExpectedProject);
   const projectDisplay = isExpectedProject ? 'Project: VERIFIED' : 'Project: MISMATCH';
 
   // Step 3: API key classification
@@ -5620,24 +5761,24 @@ async function verifyProductionRlsMatrix() {
 async function diagnoseSupabase401() {
   const startTime = Date.now();
   const config = resolveSupabaseConfiguration();
-  const ep = (state.supabase && state.supabase.endpoint) ? state.supabase.endpoint.trim() : (config.endpoint || CANONICAL_SUPABASE_REST_ENDPOINT);
-  const anonKey = (state.supabase && state.supabase.anonKey) ? state.supabase.anonKey.trim() : (config.anonKey || '');
+  const ep = config.isValid ? config.endpoint : '';
+  const anonKey = config.isValid ? config.anonKey : '';
 
   // 1. Supabase URL Test
   const projectRefMatch = ep.match(/https:\/\/([^.]+)\.supabase\.co/i);
   const projectRefFromUrl = projectRefMatch ? projectRefMatch[1] : '';
   const isUrlFormatValid = Boolean(projectRefFromUrl && ep.includes('.supabase.co'));
-  const isProjectMatch = projectRefFromUrl === CANONICAL_SUPABASE_PROJECT_REF;
+  const isProjectMatch = Boolean(config.isValid && config.isExpectedProject);
   const urlTest = {
     configured: Boolean(ep),
-    projectRef: projectRefFromUrl || CANONICAL_SUPABASE_PROJECT_REF,
+    projectRef: projectRefFromUrl || config.projectRef || 'unconfigured',
     urlValid: isUrlFormatValid && isProjectMatch,
     canonicalMatch: isProjectMatch,
     isMatch: isProjectMatch
   };
 
   // 2. Public Anonymous Key Test
-  const keyVal = validateSupabasePublicKey(anonKey, CANONICAL_SUPABASE_PROJECT_REF);
+  const keyVal = config.keyValidation || validateSupabasePublicKey(anonKey, projectRefFromUrl);
   let keyStatus = 'VALID';
   let keyDisplay = 'CONFIGURED';
   let isMismatch = false;
@@ -6048,8 +6189,8 @@ function getMigrationNetworkCounters() {
 
 function assertLiveCloudMigration() {
   const config = resolveSupabaseConfiguration();
-  if (!config.isExpectedProject || config.projectRef !== CANONICAL_SUPABASE_PROJECT_REF) {
-    throw new Error(`Live cloud migration assertion failed: Target project ref ${config.projectRef} does not match canonical ${CANONICAL_SUPABASE_PROJECT_REF}.`);
+  if (!config || !config.isValid || !config.isConfigured || !config.isExpectedProject) {
+    throw new Error(`Live cloud migration assertion failed: ${(config && config.guardErrorMessage) || 'Supabase configuration is invalid or disabled.'}`);
   }
   if (config.secretDetected) {
     throw new Error('Live cloud migration assertion failed: Secret credential detected in runtime configuration.');
@@ -6062,7 +6203,8 @@ function assertLiveCloudMigration() {
 }
 
 function isRealSupabaseRequest(url, headers = {}) {
-  const isCanonicalUrl = typeof url === 'string' && (url.startsWith(CANONICAL_SUPABASE_BASE_URL) || url.startsWith('https://logaawoigfxnisimfatf.supabase.co'));
+  const config = resolveSupabaseConfiguration();
+  const isCanonicalUrl = Boolean(config && config.isValid && config.baseUrl && typeof url === 'string' && url.startsWith(config.baseUrl));
   const hasApiKey = Boolean(headers.apikey || headers.apiKey || (headers.get && headers.get('apikey')));
   const hasAuthHeader = Boolean(headers.Authorization || headers.authorization || (headers.get && headers.get('Authorization')));
   return isCanonicalUrl && hasApiKey && hasAuthHeader;
@@ -6109,8 +6251,8 @@ async function runLiveCloudMigrationPreflight() {
   const warnings = [];
 
   const config = resolveSupabaseConfiguration();
-  if (!config.endpoint || !config.hasEndpoint) failures.push('Supabase endpoint URL not configured');
-  if (config.projectRef !== CANONICAL_SUPABASE_PROJECT_REF) failures.push(`Project ref ${config.projectRef} does not match canonical ${CANONICAL_SUPABASE_PROJECT_REF}`);
+  if (!config.isValid || !config.endpoint || !config.hasEndpoint) failures.push(config.guardErrorMessage || 'Supabase endpoint URL not configured');
+  if (!config.isExpectedProject) failures.push(`Project ref ${config.projectRef} is not authorized for the active environment`);
 
   if (!config.key || !config.hasKey) failures.push('Supabase public publishable key not configured');
   if (!config.isExpectedProject) failures.push('Publishable key project does not match target project');
@@ -6186,13 +6328,13 @@ async function upsertProductionBatchLive(table, rows, options = {}) {
   if (items.length === 0) return { ok: true, status: 200, count: 0, rows: [] };
 
   const config = resolveSupabaseConfiguration();
-  if (!config.hasEndpoint || !config.hasKey) {
-    const err = new Error('Supabase client is not configured');
+  if (!config || !config.isValid || !config.isConfigured || !config.baseUrl || !config.hasEndpoint || !config.hasKey) {
+    const err = new Error((config && config.guardErrorMessage) || 'Supabase client is not configured');
     recordLiveMigrationRequest({ table, operation: 'upsert', rowCount: items.length, httpStatus: 0, executionMode: currentMigrationExecutionMode, success: false, error: err });
     throw err;
   }
 
-  const endpoint = `${CANONICAL_SUPABASE_BASE_URL}/rest/v1/${table}`;
+  const endpoint = `${config.baseUrl}/rest/v1/${table}`;
   const headers = supabaseClient.getHeaders();
   headers['Prefer'] = 'resolution=merge-duplicates,return=representation';
 
@@ -6430,7 +6572,7 @@ async function runSupabaseHealthCheck() {
     };
   }
 
-  if (!configDiag.isExpectedProject) {
+  if (!configDiag.isExpectedProject || !configDiag.isValid) {
     state.databaseAuthorityState = DATABASE_AUTHORITY_STATE.CONFIGURATION_INVALID;
     return {
       success: false,
@@ -6441,7 +6583,7 @@ async function runSupabaseHealthCheck() {
       httpStatus: 400,
       latencyMs: 0,
       diagnostic: configDiag,
-      message: 'CONFIG MISMATCH: Supabase endpoint does not point to authorized project (logaawoigfxnisimfatf).'
+      message: configDiag.guardErrorMessage || 'CONFIG MISMATCH: Supabase endpoint does not match an authorized deployment project.'
     };
   }
 
@@ -9532,10 +9674,10 @@ async function runProductionMigrationPreflight() {
     failures.push('Supabase endpoint URL is not configured.');
   }
 
-  // 2. Project reference = logaawoigfxnisimfatf
+  // 2. Project reference validation
   const projectRef = config.projectRef || '';
-  if (projectRef !== CANONICAL_SUPABASE_PROJECT_REF) {
-    failures.push(`Supabase project ref mismatch: expected '${CANONICAL_SUPABASE_PROJECT_REF}', found '${projectRef || 'none'}'.`);
+  if (!config.isValid || !config.isExpectedProject) {
+    failures.push(`Supabase project validation failed: ${config.guardErrorMessage || `found '${projectRef || 'none'}'`}.`);
   }
 
   // 3. Public publishable/anon key configured
@@ -10533,13 +10675,9 @@ async function executePhase14_9LiveCloudMigration(options = {}) {
   // 1. LIVE CONFIGURATION & VERCEL RESOLUTION
   const config = resolveSupabaseConfiguration();
   const prodConfig = resolveSupabaseProductionConfig();
-  if (!config.endpoint || !config.endpoint.includes('logaawoigfxnisimfatf.supabase.co')) {
+  if (!config.isValid || !config.isConfigured || !config.endpoint || config.projectRef !== AUTHORIZED_PRODUCTION_PROJECT_REF) {
     state.databaseAuthorityState = DATABASE_AUTHORITY_STATE.CONNECTIVITY_FAILED;
-    throw new Error('Phase 14.9 Execution Failed: Target Supabase URL must be https://logaawoigfxnisimfatf.supabase.co');
-  }
-  if (config.projectRef !== CANONICAL_SUPABASE_PROJECT_REF) {
-    state.databaseAuthorityState = DATABASE_AUTHORITY_STATE.CONNECTIVITY_FAILED;
-    throw new Error(`Phase 14.9 Execution Failed: Project ref mismatch. Expected ${CANONICAL_SUPABASE_PROJECT_REF}, found ${config.projectRef}`);
+    throw new Error(`Phase 14.9 Execution Failed: ${config.guardErrorMessage || 'Validated production Supabase configuration is required.'}`);
   }
   if (!config.anonKey) {
     state.databaseAuthorityState = DATABASE_AUTHORITY_STATE.CONNECTIVITY_FAILED;
@@ -11786,21 +11924,23 @@ async function loadAll() {
   state.loading = true;
   render();
 
-  // 1. Load configuration and session from local store
+  // 1. Load configuration and session from local store (AUTH-46F: NEVER default to or restore unguarded endpoint/key)
   const [sbCfg, authSession, storedSbSession] = await Promise.all([
-    safeGet(STORE_KEY_SUPABASE_CONFIG, { endpoint: 'https://logaawoigfxnisimfatf.supabase.co/rest/v1/', anonKey: '', status: 'fallback' }),
+    safeGet(STORE_KEY_SUPABASE_CONFIG, { endpoint: '', anonKey: '', status: 'unconfigured' }),
     safeGet(STORE_KEY_AUTH_SESSION, null),
     safeGet('clasptek:supabase_session', null)
   ]);
 
-  if (sbCfg) {
-    state.supabase = {
-      ...state.supabase,
-      ...sbCfg,
-      anonKey: (sbCfg.anonKey && sbCfg.anonKey.trim()) ? sbCfg.anonKey.trim() : (state.supabase.anonKey || ''),
-      endpoint: (sbCfg.endpoint && sbCfg.endpoint.trim()) ? sbCfg.endpoint.trim() : (state.supabase.endpoint || '')
-    };
-  }
+  const guardedConfig = resolveSupabaseConfiguration();
+  state.supabase = {
+    ...state.supabase,
+    ...(sbCfg || {}),
+    endpoint: guardedConfig.isValid ? guardedConfig.supabaseUrl : '',
+    anonKey: guardedConfig.isValid ? guardedConfig.supabaseAnonKey : '',
+    configSource: guardedConfig.configurationSource,
+    status: guardedConfig.isValid ? (sbCfg && sbCfg.status ? sbCfg.status : 'configured') : 'unconfigured',
+    lastError: guardedConfig.isValid ? null : (guardedConfig.guardErrorMessage || 'Backend configuration unavailable')
+  };
 
   // 1b. Restore authenticated session & Supabase JWT before any database operations
   let effectiveSbSession = storedSbSession;
@@ -11938,19 +12078,17 @@ async function loadAll() {
       tokenExpiresAt: effectiveSbSession.expires_in ? Date.now() + effectiveSbSession.expires_in * 1000 : null
     };
   } else {
-    // Supabase is unconfigured (offline / demo mode)
-    if (authSession && authSession.user && authSession.token && authSession.expiresAt && authSession.expiresAt > Date.now()) {
-      isSessionAuthoritative = true;
-      state.auth = {
-        ...authSession,
-        isAuthenticated: true
-      };
-    } else {
-      state.auth = { isAuthenticated: false, user: null };
-      state.loading = false;
-      render();
-      return;
-    }
+    // AUTH-46F: Fail closed when Supabase configuration is disabled, missing, invalid, or quarantined.
+    // Never fall back to production, never authenticate via localStorage demo mode, and issue zero REST requests.
+    state.auth = { isAuthenticated: false, user: null };
+    state.authoritativeTenantId = null;
+    state.databaseAuthorityState = DATABASE_AUTHORITY_STATE.CONFIGURATION_INVALID;
+    state.diagnosticState = 'CONFIGURATION_INVALID';
+    state.supabase.status = 'unconfigured';
+    state.connectionError = 'Backend service is unavailable for this deployment environment. Please access the primary Clasptek Portal or contact your administrator.';
+    state.loading = false;
+    render();
+    return;
   }
 
   let isDbHydrated = false;
@@ -22160,10 +22298,52 @@ function renderDatabaseBannerHtml() {
   return '';
 }
 
+function renderSupabaseUnavailableScreen(root, config) {
+  if (!root) return;
+  const brandLogoHtml = `
+    <div class="cp-auth-logo-wrap">
+      <img src="assets/clasptek_logo.png" alt="Clasptek" class="cp-auth-logo" />
+    </div>
+  `;
+  const statusLabel = (config && config.disabled)
+    ? 'LEGACY STATIC ACCESS DISABLED'
+    : 'ENVIRONMENT CONFIGURATION UNAVAILABLE';
+  root.innerHTML = `
+    <div class="cp-auth-wrap" data-fail-closed="true">
+      <div class="cp-auth-card" style="max-width:480px;">
+        <div class="cp-auth-header">
+          ${brandLogoHtml}
+          <div class="cp-auth-title">Service Unavailable</div>
+          <div class="cp-auth-sub">This legacy static workspace cannot connect because backend environment configuration is unavailable or disabled for this deployment.</div>
+        </div>
+        <div class="cp-auth-alert error" style="display:block; margin-bottom:14px;">
+          <strong>Fail-Closed Environment Guard Active</strong><br/>
+          <span>Status: ${escapeHtml(statusLabel)}. No backend requests have been issued.</span>
+        </div>
+        <div style="text-align:center; margin-top:12px;">
+          <a href="/" class="cp-btn accent" style="display:inline-block; text-decoration:none; width:100%; padding:11px; font-size:14px; font-weight:700; box-sizing:border-box;">
+            Open Primary Clasptek Portal
+          </a>
+        </div>
+        <div class="cp-auth-footer">
+          &copy; ${new Date().getFullYear()} Clasptek Coaching Limited &middot; Secure Enterprise Portal
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function render(container) {
   const root = container || document.getElementById('root');
   if (state.loading) {
     root.innerHTML = '<div class="cp-empty-state" style="margin:40px auto; max-width:400px;"><div class="cp-empty-title">Loading Clasptek Portal...</div></div>';
+    return;
+  }
+
+  // AUTH-46F: Fail-closed UI gate — never leave the legacy page appearing operational when backend config is disabled/missing/invalid
+  const activeSbConfig = resolveSupabaseConfiguration();
+  if (!activeSbConfig || !activeSbConfig.isValid || !activeSbConfig.isConfigured) {
+    renderSupabaseUnavailableScreen(root, activeSbConfig);
     return;
   }
 
@@ -33101,7 +33281,7 @@ function renderProductionControlTab(container) {
               </span>
             </div>
             <div style="font-size:12px; color:var(--text-secondary); margin-top:3px;">
-              Canonical Supabase Target: <strong>https://logaawoigfxnisimfatf.supabase.co</strong> &middot; Project: <strong>logaawoigfxnisimfatf</strong>
+              Active Supabase Target: <strong>${escapeHtml((resolveSupabaseConfiguration().baseUrl) || 'Unconfigured')}</strong> &middot; Project: <strong>${escapeHtml((resolveSupabaseConfiguration().projectRef) || 'unconfigured')}</strong>
             </div>
           </div>
           <div style="display:flex; gap:8px;">
@@ -33372,7 +33552,7 @@ function renderProductionControlTab(container) {
             ${schemaRes.tablesPresent === 27 ? '✔ All 27 Canonical Production Tables Verified' : `⚠️ Forensic Schema Status: ${schemaRes.overallClassification} (${schemaRes.tablesPresent}/27 Tables Accessible)`}
           </div>
           <div style="font-size:11.5px; color:var(--text-secondary); margin-bottom:8px;">
-            Target: <strong>${escapeHtml(schemaRes.endpoint || 'https://logaawoigfxnisimfatf.supabase.co')}</strong> &middot; Classification: <strong>${schemaRes.overallClassification}</strong> &middot; Evaluated: ${new Date(schemaRes.evaluatedAt).toLocaleTimeString()}
+            Target: <strong>${escapeHtml(schemaRes.endpoint || 'Unconfigured')}</strong> &middot; Classification: <strong>${schemaRes.overallClassification}</strong> &middot; Evaluated: ${new Date(schemaRes.evaluatedAt).toLocaleTimeString()}
           </div>
           <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:4px; font-size:10.5px; max-height:160px; overflow-y:auto; background:#F8FAFC; padding:8px; border-radius:4px; border:1px solid var(--border);">
             ${Object.values(schemaRes.tables).map(t => `
@@ -33445,9 +33625,10 @@ function renderProductionControlTab(container) {
         return;
       }
 
+      const activeTarget = resolveSupabaseConfiguration().baseUrl || 'unconfigured target';
       const confirmed = confirm(
         '⚠️ PRODUCTION MIGRATION CONFIRMATION\n\n' +
-        'This operation will write legacy records to the production Supabase PostgreSQL database (https://logaawoigfxnisimfatf.supabase.co).\n\n' +
+        `This operation will write legacy records to the configured Supabase PostgreSQL database (${activeTarget}).\n\n` +
         'Existing local records will remain intact and preserved.\n\n' +
         'Do you wish to proceed with live migration?'
       );
@@ -40900,8 +41081,8 @@ function renderSupabaseModal(container) {
         </div>
         <div class="cp-modal-body">
           <div class="cp-row2" style="margin-bottom:12px;">
-            <div class="cp-field" style="margin:0;"><label>PostgREST REST Endpoint *</label><input id="sbUrl" value="${escapeHtml(state.supabase.endpoint || CANONICAL_SUPABASE_REST_ENDPOINT)}" placeholder="${CANONICAL_SUPABASE_REST_ENDPOINT}" /></div>
-            <div class="cp-field" style="margin:0;"><label>Supabase Public Anonymous Key *</label><input id="sbKey" type="password" placeholder="eyJhbGciOiJIUzI1NiIsIn..." value="${escapeHtml(state.supabase.anonKey || '')}" /></div>
+            <div class="cp-field" style="margin:0;"><label>PostgREST REST Endpoint *</label><input id="sbUrl" value="${escapeHtml(configDiag.endpoint || '')}" placeholder="https://<project-ref>.supabase.co/rest/v1/" readonly /></div>
+            <div class="cp-field" style="margin:0;"><label>Supabase Public Anonymous Key *</label><input id="sbKey" type="password" placeholder="Runtime-injected public key" value="" readonly /></div>
           </div>
 
           <!-- REPAIR & RE-TEST WORKFLOW CONTROLS -->
@@ -40922,7 +41103,7 @@ function renderSupabaseModal(container) {
               <div style="background:#FFFFFF; border:1px solid var(--border); border-radius:4px; padding:10px;">
                 <div style="font-weight:700; color:var(--primary); font-size:11.5px; margin-bottom:6px; text-transform:uppercase;">1. Configuration &amp; Project</div>
                 <div>Supabase Project: <strong>Clasptek Enterprise</strong></div>
-                <div>Project Reference: <strong style="font-family:var(--font-mono);">${escapeHtml(configDiag.projectRef || CANONICAL_SUPABASE_PROJECT_REF)}</strong></div>
+                <div>Project Reference: <strong style="font-family:var(--font-mono);">${escapeHtml(configDiag.projectRef || 'unconfigured')}</strong></div>
                 <div>REST Endpoint: <strong style="font-family:var(--font-mono); font-size:11px;">${escapeHtml(configDiag.endpoint)}</strong></div>
                 <div>Public Key: <strong style="font-family:var(--font-mono); font-size:11px;">${escapeHtml(configDiag.maskedKey || maskSecretKey(state.supabase.anonKey))}</strong></div>
                 <div>Config Source: <span class="cp-pill neutral">${escapeHtml(configDiag.configurationSource || 'APPLICATION_CONFIG')}</span></div>
@@ -40976,13 +41157,13 @@ function renderSupabaseModal(container) {
             <!-- Specific 401 Diagnosis Warning Banner if 401 active -->
             ${state.databaseAuthorityState === 'API_KEY_INVALID' ? `
               <div style="margin-top:12px; padding:12px; background:#FEF2F2; border:1.5px solid var(--danger); border-radius:4px; font-size:12px; font-family:var(--font-mono); color:#991B1B; white-space:pre-wrap;">❌ SUPABASE API KEY INVALID
-Project: ${CANONICAL_SUPABASE_PROJECT_REF}
-Endpoint: Verified
+Project: ${escapeHtml(configDiag.projectRef || 'unconfigured')}
+Endpoint: ${configDiag.hasEndpoint ? 'Verified' : 'Unavailable'}
 API Credential: Rejected by Supabase (HTTP 401)
 Authentication: Not established
 PostgreSQL: Not verified
 Authoritative Mode: LOCKED
-Action: Update the application's Supabase public API key in the field above and click 'Save Credentials &amp; Quick Ping'.</div>
+Action: Verify deployment environment configuration and re-run connectivity diagnostics.</div>
             ` : (state.connectionError || state.supabase.lastError ? `
               <div style="margin-top:12px; padding:10px 12px; background:#FEF2F2; border:1px solid #FCA5A5; border-radius:4px; font-size:12px;">
                 <strong style="color:#991B1B;">Database Status / Diagnostics:</strong>
@@ -41056,30 +41237,28 @@ Action: Update the application's Supabase public API key in the field above and 
   document.getElementById('btnCancelSb').addEventListener('click', closeModal);
   attachModalWheelHandling(container);
 
-  // 1. Revalidate Configuration Handler
+  // 1. Revalidate Configuration Handler (AUTH-46F: strictly reads guarded runtime config; never persists unguarded overrides)
   document.getElementById('btnRevalidateConfig').addEventListener('click', async () => {
     const box = document.getElementById('connectivityProbeResultBox');
     box.style.display = 'block';
     box.style.background = '#EFF6FF';
     box.style.color = '#1E40AF';
-    box.innerHTML = 'Reloading canonical configuration, resolving environment variables, and inspecting public keys...';
+    box.innerHTML = 'Reloading runtime configuration and verifying environment isolation guard...';
 
     const resolved = resolveSupabaseConfiguration();
-    state.supabase.endpoint = resolved.supabaseUrl;
-    state.supabase.anonKey = resolved.supabaseAnonKey;
+    state.supabase.endpoint = resolved.isValid ? resolved.supabaseUrl : '';
+    state.supabase.anonKey = resolved.isValid ? resolved.supabaseAnonKey : '';
     state.supabase.configSource = resolved.configurationSource;
-    await safeSet(STORE_KEY_SUPABASE_CONFIG, state.supabase);
 
-    const val = validateSupabasePublicKey(state.supabase.anonKey, CANONICAL_SUPABASE_PROJECT_REF);
-    if (!val.isValid) {
+    if (!resolved.isValid || !resolved.keyValidation || !resolved.keyValidation.isValid) {
       box.style.background = '#FEF2F2';
       box.style.color = '#991B1B';
-      box.innerHTML = `<strong>✖ CONFIGURATION INVALID</strong>: ${escapeHtml(val.failureReason)}`;
+      box.innerHTML = `<strong>✖ CONFIGURATION INVALID</strong>: ${escapeHtml(resolved.guardErrorMessage || (resolved.keyValidation && resolved.keyValidation.failureReason) || 'Environment configuration unavailable')}`;
       state.databaseAuthorityState = DATABASE_AUTHORITY_STATE.CONFIGURATION_INVALID;
     } else {
       box.style.background = '#F0FDF4';
       box.style.color = '#166534';
-      box.innerHTML = `<strong>✔ CONFIGURATION RESOLVED</strong> &middot; Project: <code>${escapeHtml(resolved.projectRef)}</code> &middot; Source: <strong>${escapeHtml(resolved.configurationSource)}</strong> &middot; Key: <code>${escapeHtml(val.maskedKey)}</code>`;
+      box.innerHTML = `<strong>✔ CONFIGURATION RESOLVED</strong> &middot; Project: <code>${escapeHtml(resolved.projectRef)}</code> &middot; Source: <strong>${escapeHtml(resolved.configurationSource)}</strong> &middot; Key: <code>${escapeHtml(resolved.keyValidation.maskedKey)}</code>`;
     }
     renderSupabaseModal(container);
   });
@@ -41123,12 +41302,19 @@ Action: Update the application's Supabase public API key in the field above and 
     renderSupabaseModal(container);
   });
 
-  // 3. Quick Save Credentials & Test Handler
+  // 3. Quick Health Check Handler (AUTH-46F: browser-editable localStorage overrides are prohibited)
   document.getElementById('btnTestSb').addEventListener('click', async () => {
-    state.supabase.endpoint = document.getElementById('sbUrl').value.trim();
-    state.supabase.anonKey = document.getElementById('sbKey').value.trim();
-    state.supabase.configSource = 'LOCAL_STORAGE';
-    await safeSet(STORE_KEY_SUPABASE_CONFIG, state.supabase);
+    const resolved = resolveSupabaseConfiguration();
+    if (!resolved.isValid || !resolved.isConfigured) {
+      state.supabase.status = 'unconfigured';
+      state.supabase.lastError = resolved.guardErrorMessage || 'Environment configuration unavailable.';
+      alert(`Supabase Connection Check Blocked:\n[${resolved.guardErrorCode || 'CONFIG_ERROR'}]\n${state.supabase.lastError}`);
+      renderSupabaseModal(container);
+      return;
+    }
+    state.supabase.endpoint = resolved.supabaseUrl;
+    state.supabase.anonKey = resolved.supabaseAnonKey;
+    state.supabase.configSource = resolved.configurationSource;
     const health = await runSupabaseHealthCheck();
     if (health.success) {
       state.supabase.status = 'connected';
