@@ -7,6 +7,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth/server';
 import { toggleFinancialPeriodLock } from '@/lib/controls/queries';
+import { apiErrorResponse } from '@/lib/utils/api-error';
 
 export const dynamic = 'force-dynamic';
 
@@ -40,7 +41,6 @@ export async function POST(request: NextRequest) {
       status: result.newStatus,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Server error';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return apiErrorResponse(err, 500, 'Unable to update financial period lock state.');
   }
 }

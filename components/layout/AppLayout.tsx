@@ -84,6 +84,11 @@ export function AppLayout({ children }: AppLayoutProps) {
 
   return (
     <div className="cp-layout">
+      {/* WCAG 2.2 AA Skip Navigation Link */}
+      <a href="#main-content" className="cp-skip-link">
+        Skip to main content
+      </a>
+
       {/* Mobile Sidebar Backdrop */}
       <div
         id="sidebarBackdrop"

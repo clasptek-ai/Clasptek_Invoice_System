@@ -37,3 +37,10 @@ next-env.d.ts
 
 # Supabase CLI
 supabase/.temp/
+
+# Sensitive operational data, backups, certificates & PII workbooks (AUTH-47 Group 0)
+backups/
+certs/
+*.xlsx
+2026_Enquires.xlsx
+test_phase_c345_*

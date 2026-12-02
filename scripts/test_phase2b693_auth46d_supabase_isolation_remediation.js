@@ -118,6 +118,11 @@ function loadTsModule(relPath, extraMocks = {}) {
         }),
       };
     }
+    if (id === '@supabase/supabase-js') {
+      return {
+        createClient: (url, key, opts) => ({ __kind: 'service', url, key, opts }),
+      };
+    }
     if (id === 'next/headers') {
       return {
         cookies: async () => ({

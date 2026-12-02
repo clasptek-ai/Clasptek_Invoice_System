@@ -34,6 +34,8 @@ export interface RecordLifecycleModalProps {
   recordCount?: number;
   dependencies?: RecordDependencyItem[];
   blockedMessage?: string | null;
+  dependencyNotice?: string | null;
+  dependencyCheckUnavailable?: boolean;
   requireReason?: boolean;
   reasonPlaceholder?: string;
   isLoading?: boolean;
@@ -52,6 +54,8 @@ export function RecordLifecycleModal({
   recordCount = 1,
   dependencies = [],
   blockedMessage,
+  dependencyNotice = null,
+  dependencyCheckUnavailable = false,
   requireReason = false,
   reasonPlaceholder = 'Please enter justification / audit remarks...',
   isLoading = false,
@@ -156,7 +160,15 @@ export function RecordLifecycleModal({
   if (!isOpen) return null;
 
   const hasDependencies = dependencies.some((d) => d.count > 0);
-  const isBlocked = Boolean(blockedMessage) || (actionType === 'DELETE' && hasDependencies);
+  // Phase 2B.6.32 (AUTH-1D / F-31-02): Fail closed on destructive DELETE whenever
+  // required dependency verification is unavailable (dependencyCheckUnavailable or dependencyNotice).
+  // Unavailable dependency data MUST NEVER be treated as zero dependencies.
+  const isDependencyUnavailableForDelete =
+    actionType === 'DELETE' && (dependencyCheckUnavailable || Boolean(dependencyNotice));
+  const isBlocked =
+    Boolean(blockedMessage) ||
+    (actionType === 'DELETE' && hasDependencies) ||
+    isDependencyUnavailableForDelete;
 
   const getActionConfig = () => {
     switch (actionType) {
@@ -469,11 +481,18 @@ export function RecordLifecycleModal({
                   <circle cx="12" cy="12" r="10" />
                   <line x1="4.93" y1="4.93" x2="19.07" y2="19.07" />
                 </svg>
-                <span>Action Blocked: Referential Dependencies Exist</span>
+                <span>
+                  {isDependencyUnavailableForDelete && !blockedMessage
+                    ? 'Action Blocked: Dependency Verification Unavailable'
+                    : 'Action Blocked: Referential Dependencies Exist'}
+                </span>
               </div>
               <div style={{ fontSize: '12.5px', color: '#7F1D1D', marginTop: '6px' }}>
                 {blockedMessage ||
-                  `This ${entityName} cannot be deleted because dependent operational records exist in the database:`}
+                  (isDependencyUnavailableForDelete
+                    ? dependencyNotice ||
+                      `Deletion of this ${entityName} is blocked because required dependency verification is unavailable or could not be completed.`
+                    : `This ${entityName} cannot be deleted because dependent operational records exist in the database:`)}
               </div>
               {hasDependencies && (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '10px' }}>
@@ -500,6 +519,24 @@ export function RecordLifecycleModal({
               <div style={{ fontSize: '12px', color: '#B91C1C', marginTop: '10px', fontStyle: 'italic' }}>
                 Recommendation: Use Archive or Deactivate instead of hard delete to preserve historical integrity.
               </div>
+            </div>
+          )}
+
+          {/* Non-Blocking Unavailable Dependency Notice (F-29-05) */}
+          {!isBlocked && dependencyNotice && (
+            <div
+              role="status"
+              style={{
+                backgroundColor: '#FFFBEB',
+                border: '1px solid #FCD34D',
+                borderRadius: '8px',
+                padding: '12px 14px',
+                fontSize: '12.5px',
+                color: '#92400E',
+                fontWeight: 500,
+              }}
+            >
+              {dependencyNotice}
             </div>
           )}
 

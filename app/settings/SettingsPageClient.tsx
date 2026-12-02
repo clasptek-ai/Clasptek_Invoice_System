@@ -10,6 +10,20 @@ import React, { useState } from 'react';
 import type { FinanceSettingsData, PaymentAccountData } from '@/types/settings';
 import { Personnel } from '@/types/finance';
 import { UserRole } from '@/types/auth';
+import { validateSupabaseBrowserProjectRef } from '@/lib/supabase/project-guard';
+
+function getValidatedPublicEndpointDisplay(): { endpoint: string; status: string } {
+  const rawUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  if (!rawUrl) {
+    return { endpoint: 'Not configured', status: 'Unconfigured' };
+  }
+  try {
+    const validatedUrl = validateSupabaseBrowserProjectRef(rawUrl, 'NEXT_PUBLIC_SUPABASE_URL');
+    return { endpoint: validatedUrl, status: 'Validated Environment Endpoint' };
+  } catch {
+    return { endpoint: 'Blocked by Project Isolation Guard', status: 'Quarantined / Invalid' };
+  }
+}
 
 
 interface SettingsProps {
@@ -719,13 +733,13 @@ export function SettingsPageClient({
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '16px' }}>
             <div style={{ background: '#FAFBFD', border: '1px solid var(--border)', borderRadius: '6px', padding: '18px' }}>
               <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--primary)', marginBottom: '6px' }}>
-                Supabase Production REST Endpoint
+                Supabase Active REST Endpoint
               </div>
               <div style={{ fontFamily: 'monospace', fontSize: '12px', wordBreak: 'break-all', marginBottom: '12px', color: 'var(--text-secondary)' }}>
-                https://logaawoigfxnisimfatf.supabase.co
+                {getValidatedPublicEndpointDisplay().endpoint}
               </div>
               <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                PostgreSQL schema version: <strong>13.0.1 (Production Hardened)</strong>
+                Endpoint status: <strong>{getValidatedPublicEndpointDisplay().status}</strong>
               </div>
             </div>
 

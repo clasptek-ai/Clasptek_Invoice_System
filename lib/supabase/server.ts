@@ -20,7 +20,8 @@
  *   guard before creating any client. The permanently quarantined production project
  *   (logaawoigfxnisimfatf) is rejected at startup. Missing or malformed URLs fail closed.
  */
-import { createServerClient, createBrowserClient } from '@supabase/ssr';
+import { createServerClient } from '@supabase/ssr';
+import { createClient } from '@supabase/supabase-js';
 import { cookies } from 'next/headers';
 import {
   resolveValidatedSupabaseUrl,
@@ -101,11 +102,9 @@ export function createSupabaseServiceClient() {
     );
   }
 
-  // Use createBrowserClient with the service key — no cookies required.
-  // This is safe because: (a) it runs server-side only, (b) the service key
-  // is never sent to the browser, (c) RLS bypass is intentional and guarded
-  // by the caller's prior authorization checks.
-  return createBrowserClient(
+  // Use standard @supabase/supabase-js createClient server-side with persistSession: false
+  // so no cookie store or browser singleton state is touched.
+  return createClient(
     url,
     serviceKey,
     {

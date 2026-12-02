@@ -143,45 +143,64 @@ export function Sidebar({
       {/* Sidebar Footer */}
       <div className="cp-sidebar-footer">
         {/* Connection Status Pill */}
-        <div
-          className="cp-conn-pill"
-          id="sidebarSupabaseStatus"
-          onClick={handlePillClick}
-          title={
-            isRestrictedRole
-              ? 'PostgreSQL Database Authority Status'
-              : 'Click to launch Supabase Diagnostic Center'
-          }
-          style={{
-            cursor: isRestrictedRole ? 'default' : 'pointer',
-            userSelect: 'none',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <span
-              className={cn(
-                'cp-conn-dot',
-                diagnostic.dotClass
+        {isRestrictedRole ? (
+          <div
+            className="cp-conn-pill"
+            id="sidebarSupabaseStatus"
+            title="PostgreSQL Database Authority Status"
+            style={{ cursor: 'default', userSelect: 'none' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <span className={cn('cp-conn-dot', diagnostic.dotClass)} />
+              {!isCollapsed && (
+                <span className="cp-conn-text" style={{ fontSize: '11px', fontWeight: 600 }}>
+                  {diagnostic.statusLabel}
+                </span>
               )}
-            />
+            </div>
             {!isCollapsed && (
-              <span className="cp-conn-text" style={{ fontSize: '11px', fontWeight: 600 }}>
-                {diagnostic.statusLabel}
+              <span
+                style={{
+                  fontSize: '10px',
+                  fontFamily: 'var(--font-mono)',
+                  opacity: 0.8,
+                }}
+              >
+                v15.0.0
               </span>
             )}
           </div>
-          {!isCollapsed && (
-            <span
-              style={{
-                fontSize: '10px',
-                fontFamily: 'var(--font-mono)',
-                opacity: 0.8,
-              }}
-            >
-              v15.0.0
-            </span>
-          )}
-        </div>
+        ) : (
+          <button
+            type="button"
+            className="cp-conn-pill"
+            id="sidebarSupabaseStatus"
+            onClick={handlePillClick}
+            title="Click to launch Supabase Diagnostic Center"
+            aria-label="Open Supabase Diagnostic Center"
+            style={{ cursor: 'pointer', userSelect: 'none', width: '100%' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <span className={cn('cp-conn-dot', diagnostic.dotClass)} />
+              {!isCollapsed && (
+                <span className="cp-conn-text" style={{ fontSize: '11px', fontWeight: 600 }}>
+                  {diagnostic.statusLabel}
+                </span>
+              )}
+            </div>
+            {!isCollapsed && (
+              <span
+                style={{
+                  fontSize: '10px',
+                  fontFamily: 'var(--font-mono)',
+                  opacity: 0.8,
+                }}
+              >
+                v15.0.0
+              </span>
+            )}
+          </button>
+        )}
 
         {/* User Profile Card */}
         <div className="cp-user-card">

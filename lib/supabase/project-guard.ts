@@ -189,10 +189,17 @@ export function extractProjectRef(url: string): string | null {
   // Reject custom ports in Supabase HTTPS API URLs
   if (parsed.port && parsed.port !== '443') return null;
 
+  // E-05: Reject percent-encoding, unexpected paths, query strings, fragments, trailing dots, and IDN/punycode
+  if (trimmed.includes('%')) return null;
+  if (parsed.pathname && parsed.pathname !== '/') return null;
+  if (parsed.search || parsed.hash) return null;
+  if (parsed.hostname.endsWith('.')) return null;
+
   const hostname = parsed.hostname.toLowerCase();
+  if (hostname.includes('xn--')) return null;
 
   // Strict hostname contract: strictly <ref>.supabase.co
-  const match = hostname.match(/^([a-z0-9][a-z0-9-]*)\.supabase\.co$/);
+  const match = hostname.match(/^([a-z0-9]{10,32})\.supabase\.co$/);
   if (!match) return null;
 
   const ref = match[1];
@@ -250,6 +257,12 @@ export function validateSupabaseProjectRef(
   if (parsed.port && parsed.port !== '443') {
     throw new Error(
       `SUPABASE_CONFIG_ERROR: ${context} must not specify a custom port for Supabase HTTPS API.`
+    );
+  }
+
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    throw new Error(
+      `SUPABASE_CONFIG_ERROR: ${context} must not contain unexpected paths, query parameters, or fragments.`
     );
   }
 
@@ -376,6 +389,12 @@ export function validateSupabaseBrowserProjectRef(
   if (parsed.port && parsed.port !== '443') {
     throw new Error(
       `SUPABASE_CONFIG_ERROR: ${context} must not specify a custom port for Supabase HTTPS API.`
+    );
+  }
+
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    throw new Error(
+      `SUPABASE_CONFIG_ERROR: ${context} must not contain unexpected paths, query parameters, or fragments.`
     );
   }
 

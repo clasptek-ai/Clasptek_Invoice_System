@@ -1,0 +1,19 @@
+# Prevent Vercel from deploying legacy functions that shadow Next.js App Router handlers
+api/meetings/
+legacy/
+
+# Exclude backup HTML files while preserving AUTH-46F fail-closed legacy static HTML/runtime-config
+index.backup.html
+clasptek_invoice_system.backup.html
+*.backup.html
+
+# Exclude sensitive backups, certificates, prospect workbooks, and operational artifacts (AUTH-47 Group 0)
+backups/
+certs/
+*.xlsx
+2026_Enquires.xlsx
+backup_clasptek_finance_pre_migration.json
+production_migration_evidence.json
+schema_inventory.json
+forensic_supabase_audit.js
+test_phase_c345_*
