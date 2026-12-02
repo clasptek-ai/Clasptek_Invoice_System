@@ -166,7 +166,11 @@ export async function PATCH(request: NextRequest) {
           .maybeSingle();
 
         if (roleErr) {
-          return NextResponse.json({ success: false, error: roleErr.message }, { status: 500 });
+          console.error('[PATCH /api/admin/users change-role] Membership update failed:', roleErr.message);
+          return NextResponse.json(
+            { success: false, error: 'Unable to update user role at this time.' },
+            { status: 500 }
+          );
         }
 
         if (!updatedMembership) {
@@ -176,26 +180,74 @@ export async function PATCH(request: NextRequest) {
           );
         }
 
-        // Also update profiles role for consistency using service client (C330D)
-        const serviceClient = createSupabaseServiceClient();
-        await serviceClient
-          .from('profiles')
-          .update({ role: dbRole, updated_at: new Date().toISOString() })
-          .eq('id', userId);
+        // Also update profiles role mirror for consistency using service client (C330D / Wave 2B-2A M1)
+        let profileSynced = false;
+        try {
+          const serviceClient = createSupabaseServiceClient();
+          const { error: profileErr } = await serviceClient
+            .from('profiles')
+            .update({ role: dbRole, updated_at: new Date().toISOString() })
+            .eq('id', userId);
 
-        await recordFinanceAuditLogFailClosed({
-          tenantId: auth.session.tenantId,
-          action: 'CHANGE_USER_ROLE',
-          entityType: 'user',
-          entityId: userId,
-          actorId: auth.session.user.id,
-          actorRole: auth.session.role,
-          reason: `Changed user role to ${role}`,
-          source: 'people_and_access',
-          newState: { role },
+          if (profileErr) {
+            console.warn('[PATCH /api/admin/users change-role] Profile mirror sync failed:', profileErr.message);
+          } else {
+            profileSynced = true;
+          }
+        } catch (profileSyncErr: unknown) {
+          console.warn(
+            '[PATCH /api/admin/users change-role] Profile mirror sync threw:',
+            profileSyncErr instanceof Error ? profileSyncErr.message : String(profileSyncErr)
+          );
+        }
+
+        try {
+          await recordFinanceAuditLogFailClosed({
+            tenantId: auth.session.tenantId,
+            action: 'CHANGE_USER_ROLE',
+            entityType: 'user',
+            entityId: userId,
+            actorId: auth.session.user.id,
+            actorRole: auth.session.role,
+            reason: profileSynced
+              ? `Changed user role to ${role}`
+              : `Changed authoritative user role to ${role} (profile mirror sync failed)`,
+            source: 'people_and_access',
+            newState: { role, dbRole, profileSynced },
+          });
+        } catch (auditErr: unknown) {
+          console.error(
+            '[PATCH /api/admin/users change-role] Audit logging failed after authoritative role update:',
+            auditErr instanceof Error ? auditErr.message : String(auditErr)
+          );
+          return NextResponse.json(
+            {
+              success: false,
+              code: 'AUDIT_LOG_FAILED_AFTER_ROLE_UPDATE',
+              authoritativeRoleUpdated: true,
+              profileSynced,
+              error:
+                'Authoritative user role was updated, but security audit logging failed. Please verify the user role and audit trail.',
+            },
+            { status: 500 }
+          );
+        }
+
+        if (!profileSynced) {
+          return NextResponse.json({
+            success: true,
+            message: `Role updated to ${role}`,
+            profileSynced: false,
+            warning:
+              'Authoritative user role was updated, but the secondary profile mirror could not be synchronized.',
+          });
+        }
+
+        return NextResponse.json({
+          success: true,
+          message: `Role updated to ${role}`,
+          profileSynced: true,
         });
-
-        return NextResponse.json({ success: true, message: `Role updated to ${role}` });
       }
 
       case 'toggle-status': {
