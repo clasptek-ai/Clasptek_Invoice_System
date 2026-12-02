@@ -21,6 +21,16 @@ import { recordFinanceAuditLog } from '@/lib/finance/queries';
 import { createServerClient, createSupabaseServiceClient } from '@/lib/supabase/server';
 import { USER_ROLES, UserRole } from '@/types/auth';
 
+const CANONICAL_TO_DB_ROLE: Record<UserRole, string> = {
+  'Super Admin': 'SUPER_ADMIN',
+  'Finance Manager': 'FINANCE_MANAGER',
+  'Finance Staff': 'FINANCE_STAFF',
+  'Finance Viewer': 'FINANCE_VIEWER',
+  'Staff': 'STAFF',
+  'Facilitator': 'FACILITATOR',
+  'Student': 'STUDENT',
+};
+
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
@@ -107,11 +117,14 @@ export async function PATCH(request: NextRequest) {
           );
         }
 
-        // Map role to DB enum
-        const dbRole = role === 'Super Admin' ? 'SUPER_ADMIN'
-          : role === 'Finance Manager' ? 'FINANCE_MANAGER'
-          : role === 'Finance Staff' ? 'FINANCE_STAFF'
-          : 'STAFF';
+        // Exhaustive canonical role-to-DB mapping (fail closed on unmapped role)
+        const dbRole = CANONICAL_TO_DB_ROLE[role as UserRole];
+        if (!dbRole) {
+          return NextResponse.json(
+            { success: false, error: `Unsupported role mapping: ${role}` },
+            { status: 400 }
+          );
+        }
 
         // Check if target user is currently an active Super Admin
         const { data: currentMem } = await supabase
@@ -144,14 +157,23 @@ export async function PATCH(request: NextRequest) {
           return NextResponse.json({ success: true, message: `Role updated to ${role}` });
         }
 
-        const { error: roleErr } = await supabase
+        const { data: updatedMembership, error: roleErr } = await supabase
           .from('tenant_memberships')
           .update({ role: dbRole, updated_at: new Date().toISOString() })
           .eq('user_id', userId)
-          .eq('tenant_id', auth.session.tenantId);
+          .eq('tenant_id', auth.session.tenantId)
+          .select('user_id, role')
+          .maybeSingle();
 
         if (roleErr) {
           return NextResponse.json({ success: false, error: roleErr.message }, { status: 500 });
+        }
+
+        if (!updatedMembership) {
+          return NextResponse.json(
+            { success: false, error: 'User membership not found or update rejected by policy.' },
+            { status: 404 }
+          );
         }
 
         // Also update profiles role for consistency using service client (C330D)

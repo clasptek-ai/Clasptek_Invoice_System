@@ -6,7 +6,7 @@
  * Phase 9B: Administration & Governance Module Migration
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { AdminPersonnel, AdminUser, UserSecurityActivityItem } from '../../lib/admin/personnel-queries';
 import { UserRole, USER_ROLES } from '@/types/auth';
 import { downloadSafeCsv } from '@/lib/utils/csv';
@@ -84,6 +84,287 @@ interface PeopleAccessProps {
   currentUserId?: string;
 }
 
+export interface PeopleLifecycleModalState {
+  isOpen: boolean;
+  target?: AdminPersonnel;
+  actionType: 'DELETE' | 'DEACTIVATE';
+  dependencies: Array<{ label: string; count: number }>;
+  isBlocked?: boolean;
+  blockedMessage?: string;
+  dependencyCheckUnavailable?: boolean;
+  isLoading?: boolean;
+}
+
+export interface PeopleDependencyCheckTracker {
+  requestSeq: number;
+  activeTargetId: string | null;
+  abortController: AbortController | null;
+  isMounted: boolean;
+  isDeleting: boolean;
+}
+
+export function createPeopleDependencyCheckTracker(): PeopleDependencyCheckTracker {
+  return {
+    requestSeq: 0,
+    activeTargetId: null,
+    abortController: null,
+    isMounted: true,
+    isDeleting: false,
+  };
+}
+
+function isValidNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+export function invalidatePeopleDependencyCheck(tracker: PeopleDependencyCheckTracker): void {
+  tracker.requestSeq += 1;
+  tracker.activeTargetId = null;
+  if (tracker.abortController) {
+    try {
+      tracker.abortController.abort();
+    } catch {
+      // Ignore abort errors on already-settled controllers
+    }
+    tracker.abortController = null;
+  }
+}
+
+// Phase 2B.6.36 (AUTH-1F / F-35-02): Authoritative async personnel dependency check runner with
+// monotonic request-sequence + target-identity + AbortController + mount guards.
+export async function runPeopleDependencyCheck(params: {
+  target: AdminPersonnel;
+  tracker: PeopleDependencyCheckTracker;
+  setLifecycleModal: React.Dispatch<React.SetStateAction<PeopleLifecycleModalState>>;
+  fetchImpl?: typeof fetch;
+}): Promise<void> {
+  const { target, tracker, setLifecycleModal, fetchImpl = fetch } = params;
+
+  if (tracker.abortController) {
+    try {
+      tracker.abortController.abort();
+    } catch {
+      // Ignore abort errors
+    }
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const seq = ++tracker.requestSeq;
+  tracker.activeTargetId = target.id;
+  tracker.abortController = controller;
+
+  const isCurrentRequest = () =>
+    tracker.isMounted &&
+    tracker.requestSeq === seq &&
+    tracker.activeTargetId === target.id;
+
+  setLifecycleModal({
+    isOpen: true,
+    target,
+    actionType: 'DELETE',
+    dependencies: [],
+    isBlocked: true,
+    dependencyCheckUnavailable: true,
+    blockedMessage: undefined,
+    isLoading: true,
+  });
+
+  try {
+    const res = await fetchImpl(
+      `/api/admin/personnel?action=check-dependencies&id=${encodeURIComponent(target.id)}`,
+      controller ? { signal: controller.signal } : undefined
+    );
+    if (!isCurrentRequest()) return;
+
+    const data = await res.json().catch(() => null);
+    if (!isCurrentRequest()) return;
+
+    const isValidPayload =
+      res.ok &&
+      data !== null &&
+      typeof data === 'object' &&
+      data.success === true &&
+      data.dependencyCheckUnavailable !== true &&
+      typeof data.canDelete === 'boolean' &&
+      isValidNonNegativeInteger(data.payslipCount) &&
+      isValidNonNegativeInteger(data.reportCount) &&
+      isValidNonNegativeInteger(data.trainingSessionCount) &&
+      isValidNonNegativeInteger(data.facilitatorSessionCount) &&
+      isValidNonNegativeInteger(data.meetingCount) &&
+      isValidNonNegativeInteger(data.cohortLeadCount) &&
+      isValidNonNegativeInteger(data.auditLogCount);
+
+    if (!isValidPayload) {
+      const errDetail =
+        data && typeof data === 'object' && typeof data.error === 'string' && data.error.trim()
+          ? data.error.trim()
+          : !res.ok
+          ? `Dependency check failed (HTTP ${res.status}).`
+          : 'Dependency check returned a malformed or incomplete response.';
+      setLifecycleModal((prev) => {
+        if (!isCurrentRequest() || !prev.isOpen || prev.target?.id !== target.id) return prev;
+        return {
+          ...prev,
+          isOpen: true,
+          target,
+          actionType: 'DELETE',
+          dependencies: [],
+          isBlocked: true,
+          dependencyCheckUnavailable: true,
+          blockedMessage: `${errDetail} Permanent deletion is blocked until dependency verification succeeds. Use Deactivate instead.`,
+          isLoading: false,
+        };
+      });
+      return;
+    }
+
+    const payslips = data.payslipCount;
+    const reports = data.reportCount;
+    const trainingSessions = data.trainingSessionCount;
+    const facilitatorSessions = data.facilitatorSessionCount;
+    const meetings = data.meetingCount;
+    const cohortLeads = data.cohortLeadCount;
+    const auditLogs = data.auditLogCount;
+    const hasDeps =
+      payslips > 0 ||
+      reports > 0 ||
+      trainingSessions > 0 ||
+      facilitatorSessions > 0 ||
+      meetings > 0 ||
+      cohortLeads > 0 ||
+      auditLogs > 0 ||
+      data.canDelete !== true;
+
+    const depList: Array<{ label: string; count: number }> = [
+      { label: 'Historical Payslips', count: payslips },
+      { label: 'Facilitator Delivery Reports', count: reports },
+    ];
+    if (trainingSessions > 0) depList.push({ label: 'Training Sessions', count: trainingSessions });
+    if (facilitatorSessions > 0) depList.push({ label: 'Facilitator Sessions', count: facilitatorSessions });
+    if (meetings > 0) depList.push({ label: 'Meeting Assignments & History', count: meetings });
+    if (cohortLeads > 0) depList.push({ label: 'Cohort Leadership History', count: cohortLeads });
+    if (auditLogs > 0) depList.push({ label: 'Personnel Audit Trail', count: auditLogs });
+
+    setLifecycleModal((prev) => {
+      if (!isCurrentRequest() || !prev.isOpen || prev.target?.id !== target.id) return prev;
+      return {
+        ...prev,
+        isOpen: true,
+        target,
+        actionType: 'DELETE',
+        dependencies: depList,
+        isBlocked: hasDeps,
+        dependencyCheckUnavailable: false,
+        blockedMessage: hasDeps
+          ? 'Cannot permanently delete personnel: protected financial, academic, meeting, cohort-leadership, or audit attribution records exist. Under CLASPTEK governance rules, use Deactivate instead to preserve historical attribution.'
+          : undefined,
+        isLoading: false,
+      };
+    });
+  } catch {
+    if (!isCurrentRequest()) return;
+    setLifecycleModal((prev) => {
+      if (!isCurrentRequest() || !prev.isOpen || prev.target?.id !== target.id) return prev;
+      return {
+        ...prev,
+        isOpen: true,
+        target,
+        actionType: 'DELETE',
+        dependencies: [],
+        isBlocked: true,
+        dependencyCheckUnavailable: true,
+        blockedMessage:
+          'Unable to verify personnel dependencies due to a network or server error. Permanent deletion is blocked; use Deactivate instead.',
+        isLoading: false,
+      };
+    });
+  } finally {
+    if (tracker.abortController === controller) {
+      tracker.abortController = null;
+    }
+  }
+}
+
+// Wave 2B-1.1 (F-W2B1-L3): Synchronous duplicate-submission lock + active-target verification
+// for personnel deletion confirmation. Prevents double-click DELETEs and stale target reuse.
+export async function executePeopleDeleteConfirmation(params: {
+  lifecycleModal: PeopleLifecycleModalState;
+  tracker: PeopleDependencyCheckTracker;
+  setIsSubmitting: React.Dispatch<React.SetStateAction<boolean>>;
+  setPersonnelList: React.Dispatch<React.SetStateAction<AdminPersonnel[]>>;
+  setLifecycleModal: React.Dispatch<React.SetStateAction<PeopleLifecycleModalState>>;
+  notify: (type: 'success' | 'error', message: string) => void;
+  fetchImpl?: typeof fetch;
+}): Promise<{ submitted: boolean; deleted: boolean }> {
+  const {
+    lifecycleModal,
+    tracker,
+    setIsSubmitting,
+    setPersonnelList,
+    setLifecycleModal,
+    notify,
+    fetchImpl = fetch,
+  } = params;
+
+  const target = lifecycleModal.target;
+  if (
+    tracker.isDeleting ||
+    !tracker.isMounted ||
+    !lifecycleModal.isOpen ||
+    !target ||
+    !target.id ||
+    tracker.activeTargetId !== target.id ||
+    lifecycleModal.isLoading ||
+    lifecycleModal.dependencyCheckUnavailable !== false ||
+    lifecycleModal.isBlocked !== false ||
+    Boolean(lifecycleModal.blockedMessage)
+  ) {
+    return { submitted: false, deleted: false };
+  }
+
+  tracker.isDeleting = true;
+  setIsSubmitting(true);
+
+  try {
+    const res = await fetchImpl(`/api/admin/personnel?id=${encodeURIComponent(target.id)}`, {
+      method: 'DELETE',
+    });
+    const result = await res.json().catch(() => null);
+    if (!res.ok || !result || result.success !== true) {
+      const errMsg =
+        result && typeof result.error === 'string' && result.error.trim()
+          ? result.error.trim()
+          : 'Delete failed';
+      throw new Error(errMsg);
+    }
+
+    if (tracker.isMounted) {
+      invalidatePeopleDependencyCheck(tracker);
+      setPersonnelList((prev) => prev.filter((item) => item.id !== target.id));
+      notify('success', `Personnel ${target.employeeId} permanently removed.`);
+      setLifecycleModal({
+        isOpen: false,
+        actionType: 'DELETE',
+        dependencies: [],
+        dependencyCheckUnavailable: false,
+        isLoading: false,
+      });
+    }
+    return { submitted: true, deleted: true };
+  } catch (err: unknown) {
+    if (tracker.isMounted) {
+      const msg = err instanceof Error ? err.message : 'Delete failed';
+      notify('error', msg);
+    }
+    return { submitted: true, deleted: false };
+  } finally {
+    tracker.isDeleting = false;
+    if (tracker.isMounted) {
+      setIsSubmitting(false);
+    }
+  }
+}
+
 export function PeopleAccessPageClient({
   initialPersonnel,
   initialUsers,
@@ -111,18 +392,37 @@ export function PeopleAccessPageClient({
   const [filterUserRole, setFilterUserRole] = useState('ALL');
 
   // Lifecycle modal state
-  const [lifecycleModal, setLifecycleModal] = useState<{
-    isOpen: boolean;
-    target?: AdminPersonnel;
-    actionType: 'DELETE' | 'DEACTIVATE';
-    dependencies: Array<{ label: string; count: number }>;
-    isBlocked?: boolean;
-    blockedMessage?: string;
-  }>({
+  const [lifecycleModal, setLifecycleModal] = useState<PeopleLifecycleModalState>({
     isOpen: false,
     actionType: 'DELETE',
     dependencies: [],
+    dependencyCheckUnavailable: false,
+    isLoading: false,
   });
+
+  const dependencyCheckTrackerRef = useRef<PeopleDependencyCheckTracker>(
+    createPeopleDependencyCheckTracker()
+  );
+
+  useEffect(() => {
+    const tracker = dependencyCheckTrackerRef.current;
+    tracker.isMounted = true;
+    return () => {
+      tracker.isMounted = false;
+      invalidatePeopleDependencyCheck(tracker);
+    };
+  }, []);
+
+  const handleCloseLifecycleModal = useCallback(() => {
+    invalidatePeopleDependencyCheck(dependencyCheckTrackerRef.current);
+    setLifecycleModal({
+      isOpen: false,
+      actionType: 'DELETE',
+      dependencies: [],
+      dependencyCheckUnavailable: false,
+      isLoading: false,
+    });
+  }, []);
 
   // Modals state
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -636,53 +936,25 @@ export function PeopleAccessPageClient({
     }
   };
 
+  // Phase 2B.6.34 & 2B.6.36 (AUTH-1E / AUTH-1F): Fail-closed personnel dependency verification
+  // with stale async response & AbortController protection.
   const handleOpenDeletePersonnel = async (p: AdminPersonnel) => {
-    try {
-      const res = await fetch(`/api/admin/personnel?action=check-dependencies&id=${encodeURIComponent(p.id)}`);
-      const data = await res.json();
-      const payslips = data.payslipCount || 0;
-      const reports = data.reportCount || 0;
-      const hasDeps = payslips > 0 || reports > 0;
-
-      setLifecycleModal({
-        isOpen: true,
-        target: p,
-        actionType: 'DELETE',
-        dependencies: [
-          { label: 'Historical Payslips', count: payslips },
-          { label: 'Facilitator Delivery Reports', count: reports },
-        ],
-        isBlocked: hasDeps,
-        blockedMessage: hasDeps
-          ? `Cannot permanently delete personnel: ${payslips > 0 ? `${payslips} payslip(s) ` : ''}${reports > 0 ? `${reports} facilitator report(s) ` : ''}exist in tenant records. Under financial and academic governance regulations, records with transaction history cannot be deleted. Deactivate this profile instead.`
-          : undefined,
-      });
-    } catch {
-      setLifecycleModal({
-        isOpen: true,
-        target: p,
-        actionType: 'DELETE',
-        dependencies: [],
-      });
-    }
+    await runPeopleDependencyCheck({
+      target: p,
+      tracker: dependencyCheckTrackerRef.current,
+      setLifecycleModal,
+    });
   };
 
   const handleConfirmDeletePersonnel = async () => {
-    if (!lifecycleModal.target) return;
-    try {
-      const res = await fetch(`/api/admin/personnel?id=${encodeURIComponent(lifecycleModal.target.id)}`, {
-        method: 'DELETE',
-      });
-      const result = await res.json();
-      if (!result.success) throw new Error(result.error);
-
-      setPersonnelList((prev) => prev.filter((item) => item.id !== lifecycleModal.target?.id));
-      notify('success', `Personnel ${lifecycleModal.target.employeeId} permanently removed.`);
-      setLifecycleModal({ isOpen: false, actionType: 'DELETE', dependencies: [] });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Delete failed';
-      notify('error', msg);
-    }
+    await executePeopleDeleteConfirmation({
+      lifecycleModal,
+      tracker: dependencyCheckTrackerRef.current,
+      setIsSubmitting,
+      setPersonnelList,
+      setLifecycleModal,
+      notify,
+    });
   };
 
   // Open User Account Creation Modal
@@ -2618,14 +2890,15 @@ export function PeopleAccessPageClient({
       {lifecycleModal.isOpen && lifecycleModal.target && (
         <RecordLifecycleModal
           isOpen={lifecycleModal.isOpen}
-          onClose={() => setLifecycleModal({ isOpen: false, actionType: 'DELETE', dependencies: [] })}
+          onClose={handleCloseLifecycleModal}
           onConfirm={handleConfirmDeletePersonnel}
           entityName="Personnel Record"
           recordIdentifier={lifecycleModal.target.fullName}
           actionType="DELETE"
           dependencies={lifecycleModal.dependencies}
           blockedMessage={lifecycleModal.blockedMessage}
-          isLoading={isSubmitting}
+          dependencyCheckUnavailable={Boolean(lifecycleModal.dependencyCheckUnavailable)}
+          isLoading={Boolean(lifecycleModal.isLoading || isSubmitting)}
         />
       )}
     </div>
