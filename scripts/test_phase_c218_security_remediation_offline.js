@@ -64,7 +64,9 @@ async function runPhaseC218Suite() {
     // Check initiateAdminPasswordReset signature and return block
     const fnStart = personnelQueriesSource.indexOf('export async function initiateAdminPasswordReset');
     assert(fnStart !== -1, 'Missing initiateAdminPasswordReset function');
-    const fnSegment = personnelQueriesSource.slice(fnStart, fnStart + 3500);
+    const nextExportOffset = personnelQueriesSource.slice(fnStart + 1).search(/\r?\nexport\s+/);
+    assert(nextExportOffset !== -1, 'Missing top-level export boundary after initiateAdminPasswordReset');
+    const fnSegment = personnelQueriesSource.slice(fnStart, fnStart + 1 + nextExportOffset);
 
     assert(!fnSegment.includes('resetToken: resetToken'), 'Must not return resetToken in return object');
     assert(!fnSegment.includes('resetToken: string'), 'Must not declare resetToken in return type signature');
