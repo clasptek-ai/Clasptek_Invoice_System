@@ -60,13 +60,16 @@ async function runPhaseC218Suite() {
   // -------------------------------------------------------------------------
   console.log('[1/6] Fix 1 — Secure Password Reset & Zero Token Exposure:');
 
-  it('initiateAdminPasswordReset does NOT return resetToken in its return object', () => {
-    // Check initiateAdminPasswordReset signature and return block
-    const fnStart = personnelQueriesSource.indexOf('export async function initiateAdminPasswordReset');
-    assert(fnStart !== -1, 'Missing initiateAdminPasswordReset function');
+  const getExportedFnSegment = (fnSignature) => {
+    const fnStart = personnelQueriesSource.indexOf(fnSignature);
+    assert(fnStart !== -1, `Missing ${fnSignature}`);
     const nextExportOffset = personnelQueriesSource.slice(fnStart + 1).search(/\r?\nexport\s+/);
-    assert(nextExportOffset !== -1, 'Missing top-level export boundary after initiateAdminPasswordReset');
-    const fnSegment = personnelQueriesSource.slice(fnStart, fnStart + 1 + nextExportOffset);
+    assert(nextExportOffset !== -1, `Missing top-level export boundary after ${fnSignature}`);
+    return personnelQueriesSource.slice(fnStart, fnStart + 1 + nextExportOffset);
+  };
+
+  it('initiateAdminPasswordReset does NOT return resetToken in its return object', () => {
+    const fnSegment = getExportedFnSegment('export async function initiateAdminPasswordReset');
 
     assert(!fnSegment.includes('resetToken: resetToken'), 'Must not return resetToken in return object');
     assert(!fnSegment.includes('resetToken: string'), 'Must not declare resetToken in return type signature');
@@ -82,24 +85,21 @@ async function runPhaseC218Suite() {
   });
 
   it('initiateAdminPasswordReset rejects suspended or revoked accounts', () => {
-    const fnStart = personnelQueriesSource.indexOf('export async function initiateAdminPasswordReset');
-    const fnSegment = personnelQueriesSource.slice(fnStart, fnStart + 3000);
+    const fnSegment = getExportedFnSegment('export async function initiateAdminPasswordReset');
 
     assert(fnSegment.includes('membership.status === \'suspended\''), 'Must verify membership status is not suspended');
     assert(fnSegment.includes('Cannot initiate password reset for a suspended or revoked account'), 'Must reject suspended accounts');
   });
 
   it('initiateAdminPasswordReset rejects deactivated or terminated personnel', () => {
-    const fnStart = personnelQueriesSource.indexOf('export async function initiateAdminPasswordReset');
-    const fnSegment = personnelQueriesSource.slice(fnStart, fnStart + 3000);
+    const fnSegment = getExportedFnSegment('export async function initiateAdminPasswordReset');
 
     assert(fnSegment.includes('personnel.employment_status === \'deactivated\''), 'Must check personnel deactivated status');
     assert(fnSegment.includes('Cannot initiate password reset for a deactivated or terminated personnel account'), 'Must reject deactivated personnel');
   });
 
   it('initiateAdminPasswordReset calls Supabase GoTrue resetPasswordForEmail', () => {
-    const fnStart = personnelQueriesSource.indexOf('export async function initiateAdminPasswordReset');
-    const fnSegment = personnelQueriesSource.slice(fnStart, fnStart + 3000);
+    const fnSegment = getExportedFnSegment('export async function initiateAdminPasswordReset');
 
     assert(fnSegment.includes('adminClient.auth.resetPasswordForEmail'), 'Must invoke GoTrue resetPasswordForEmail');
   });
@@ -190,7 +190,8 @@ async function runPhaseC218Suite() {
 
     assert(fnSegment.includes('executeAtomicSuperAdminGovernance') || fnSegment.includes('SUPER_ADMIN'), 'Must protect Super Admin access revocation');
     assert(fnSegment.includes('status: \'suspended\''), 'Must suspend tenant membership');
-    assert(fnSegment.includes('is_active: false'), 'Must mark profile inactive');
+    assert(fnSegment.includes('.eq(\'tenant_id\', tenantId)'), 'Must tenant-scope membership suspension');
+    assert(!fnSegment.includes('is_active:'), 'Option B: must NOT write profiles.is_active');
     assert(!fnSegment.includes('employment_status: \'deactivated\''), 'Must NOT alter personnel employment status (DEF-C219-06)');
     assert(fnSegment.includes('adminClient.auth.admin.signOut(userId, \'global\')'), 'Must terminate active sessions');
     assert(fnSegment.includes('REVOKE_USER_ACCESS'), 'Must audit REVOKE_USER_ACCESS');
@@ -202,7 +203,8 @@ async function runPhaseC218Suite() {
     const fnSegment = personnelQueriesSource.slice(fnStart, fnStart + 2000);
 
     assert(fnSegment.includes('status: \'active\''), 'Must restore tenant membership to active');
-    assert(fnSegment.includes('is_active: true'), 'Must restore profile to active');
+    assert(fnSegment.includes('.eq(\'tenant_id\', tenantId)'), 'Must tenant-scope membership reactivation');
+    assert(!fnSegment.includes('is_active:'), 'Option B: must NOT write profiles.is_active');
     assert(!fnSegment.includes('employment_status: \'active\''), 'Must NOT mutate personnel employment status (DEF-C219-06)');
     assert(fnSegment.includes('REACTIVATE_USER'), 'Must audit REACTIVATE_USER');
   });

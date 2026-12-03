@@ -285,7 +285,7 @@ async function main() {
       );
       assert.strictEqual(res.status, 200, `Expected 200 for ${canonicalRole}, got ${res.status}`);
       assert.strictEqual(lastMembershipUpdate.role, expectedDbRole, `${canonicalRole} must map to ${expectedDbRole}`);
-      assert.strictEqual(lastProfileUpdate.role, expectedDbRole, `profiles.role for ${canonicalRole} must map to ${expectedDbRole}`);
+      assert.strictEqual(lastProfileUpdate, null, `Option B: change-role for ${canonicalRole} must NOT write profiles.role`);
       assert(hasEqPair(lastMembershipUpdateEqs, 'user_id', 'target-user-1'), 'Membership update must filter user_id');
       assert(hasEqPair(lastMembershipUpdateEqs, 'tenant_id', 'tenant-1'), 'Membership update must filter tenant_id');
     }

@@ -227,9 +227,13 @@ runAssertion(27, 'Access Revocation', 'Revoke Sessions invalidates sessions via 
 });
 
 // 28. Revoked account cannot access protected server operations
-runAssertion(28, 'Access Revocation', 'Revoked account is marked suspended in tenant_memberships and inactive in profiles', () => {
-  assert(queriesContent.includes(".update({ status: 'suspended', updated_at: new Date().toISOString() })"), 'Suspends membership');
-  assert(queriesContent.includes(".update({ is_active: false, updated_at: new Date().toISOString() })"), 'Marks profile inactive');
+runAssertion(28, 'Access Revocation', 'Revoked account is authoritatively suspended in tenant_memberships without global profile mutation', () => {
+  const revokeStart = queriesContent.indexOf('export async function revokeUserAccess');
+  const revokeEnd = queriesContent.indexOf('export async function reactivateUserAccess');
+  const revokeFnBody = queriesContent.slice(revokeStart, revokeEnd);
+  assert(revokeFnBody.includes(".update({ status: 'suspended', updated_at: new Date().toISOString() })"), 'Suspends tenant membership');
+  assert(revokeFnBody.includes(".eq('tenant_id', tenantId)"), 'Enforces tenant scoping on suspension');
+  assert(!revokeFnBody.includes('is_active:'), 'Option B: must not mutate global profiles.is_active');
 });
 
 // 29. Reactivation does not silently restore an old role

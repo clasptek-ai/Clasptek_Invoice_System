@@ -19,17 +19,7 @@ import {
 } from '../../../../lib/admin/personnel-queries';
 import { recordFinanceAuditLog } from '@/lib/finance/queries';
 import { createServerClient, createSupabaseServiceClient } from '@/lib/supabase/server';
-import { USER_ROLES, UserRole } from '@/types/auth';
-
-const CANONICAL_TO_DB_ROLE: Record<UserRole, string> = {
-  'Super Admin': 'SUPER_ADMIN',
-  'Finance Manager': 'FINANCE_MANAGER',
-  'Finance Staff': 'FINANCE_STAFF',
-  'Finance Viewer': 'FINANCE_VIEWER',
-  'Staff': 'STAFF',
-  'Facilitator': 'FACILITATOR',
-  'Student': 'STUDENT',
-};
+import { CANONICAL_TO_DB_ROLE, USER_ROLES, UserRole } from '@/types/auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -180,27 +170,8 @@ export async function PATCH(request: NextRequest) {
           );
         }
 
-        // Also update profiles role mirror for consistency using service client (C330D / Wave 2B-2A M1)
-        let profileSynced = false;
-        try {
-          const serviceClient = createSupabaseServiceClient();
-          const { error: profileErr } = await serviceClient
-            .from('profiles')
-            .update({ role: dbRole, updated_at: new Date().toISOString() })
-            .eq('id', userId);
-
-          if (profileErr) {
-            console.warn('[PATCH /api/admin/users change-role] Profile mirror sync failed:', profileErr.message);
-          } else {
-            profileSynced = true;
-          }
-        } catch (profileSyncErr: unknown) {
-          console.warn(
-            '[PATCH /api/admin/users change-role] Profile mirror sync threw:',
-            profileSyncErr instanceof Error ? profileSyncErr.message : String(profileSyncErr)
-          );
-        }
-
+        // Option B (Wave 2B-3B): tenant_memberships.role is the sole authoritative role store.
+        // Do not write redundant profile role mirrors to public.profiles.
         try {
           await recordFinanceAuditLogFailClosed({
             tenantId: auth.session.tenantId,
@@ -209,11 +180,9 @@ export async function PATCH(request: NextRequest) {
             entityId: userId,
             actorId: auth.session.user.id,
             actorRole: auth.session.role,
-            reason: profileSynced
-              ? `Changed user role to ${role}`
-              : `Changed authoritative user role to ${role} (profile mirror sync failed)`,
+            reason: `Changed authoritative user role to ${role}`,
             source: 'people_and_access',
-            newState: { role, dbRole, profileSynced },
+            newState: { role, dbRole },
           });
         } catch (auditErr: unknown) {
           console.error(
@@ -225,7 +194,6 @@ export async function PATCH(request: NextRequest) {
               success: false,
               code: 'AUDIT_LOG_FAILED_AFTER_ROLE_UPDATE',
               authoritativeRoleUpdated: true,
-              profileSynced,
               error:
                 'Authoritative user role was updated, but security audit logging failed. Please verify the user role and audit trail.',
             },
@@ -233,20 +201,9 @@ export async function PATCH(request: NextRequest) {
           );
         }
 
-        if (!profileSynced) {
-          return NextResponse.json({
-            success: true,
-            message: `Role updated to ${role}`,
-            profileSynced: false,
-            warning:
-              'Authoritative user role was updated, but the secondary profile mirror could not be synchronized.',
-          });
-        }
-
         return NextResponse.json({
           success: true,
           message: `Role updated to ${role}`,
-          profileSynced: true,
         });
       }
 

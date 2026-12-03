@@ -6,7 +6,12 @@
 
 import { createServerClient, createSupabaseServiceClient } from '@/lib/supabase/server';
 import { recordFinanceAuditLog } from '@/lib/finance/queries';
-import { UserRole } from '@/types/auth';
+import {
+  CANONICAL_DB_ROLES,
+  USER_ROLES,
+  UserRole,
+  resolveCanonicalRoleToDbRole,
+} from '@/types/auth';
 
 export interface FinanceAuditLogEntry {
   id?: string;
@@ -610,16 +615,42 @@ export async function initiateAdminPasswordReset(
   targetUserId: string,
   reason?: string
 ): Promise<{ success: boolean; error?: string; message?: string; email?: string; targetName?: string }> {
+  if (!tenantId || !targetUserId) {
+    return { success: false, error: 'Organization context and target user are required.' };
+  }
+
   const supabase = await activeDeps.createServerClient();
 
-  const { data: membership, error: memErr } = await supabase
-    .from('tenant_memberships')
-    .select('user_id, status, role')
-    .eq('tenant_id', tenantId)
-    .eq('user_id', targetUserId)
-    .maybeSingle();
+  let membership: { user_id: string; status: string; role: string } | null = null;
+  try {
+    const { data, error: memErr } = await supabase
+      .from('tenant_memberships')
+      .select('user_id, status, role')
+      .eq('tenant_id', tenantId)
+      .eq('user_id', targetUserId)
+      .maybeSingle();
 
-  if (memErr || !membership) {
+    if (memErr) {
+      console.error('[initiateAdminPasswordReset] Membership lookup failed:', memErr.message);
+      return {
+        success: false,
+        error: 'Unable to verify user membership at this time. Password reset request rejected.',
+      };
+    }
+
+    membership = data;
+  } catch (err: unknown) {
+    console.error(
+      '[initiateAdminPasswordReset] Membership lookup threw:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return {
+      success: false,
+      error: 'Unable to verify user membership at this time. Password reset request rejected.',
+    };
+  }
+
+  if (!membership) {
     return { success: false, error: 'User account not found within this organization.' };
   }
 
@@ -627,12 +658,48 @@ export async function initiateAdminPasswordReset(
     return { success: false, error: 'Cannot initiate password reset for a suspended or revoked account.' };
   }
 
-  const { data: personnel } = await supabase
-    .from('personnel')
-    .select('employment_status, email, full_name')
-    .eq('tenant_id', tenantId)
-    .eq('user_id', targetUserId)
-    .maybeSingle();
+  if (membership.status === 'invited') {
+    return {
+      success: false,
+      error: 'Cannot initiate password reset for an invited account. Use the resend-invite workflow instead.',
+    };
+  }
+
+  if (membership.status !== 'active') {
+    return {
+      success: false,
+      error: 'Cannot initiate password reset unless the user has an active membership in this organization.',
+    };
+  }
+
+  let personnel: { employment_status?: string; email?: string; full_name?: string } | null = null;
+  try {
+    const { data, error: persErr } = await supabase
+      .from('personnel')
+      .select('employment_status, email, full_name')
+      .eq('tenant_id', tenantId)
+      .eq('user_id', targetUserId)
+      .maybeSingle();
+
+    if (persErr) {
+      console.error('[initiateAdminPasswordReset] Personnel lookup failed:', persErr.message);
+      return {
+        success: false,
+        error: 'Unable to verify personnel status at this time. Password reset request rejected.',
+      };
+    }
+
+    personnel = data;
+  } catch (err: unknown) {
+    console.error(
+      '[initiateAdminPasswordReset] Personnel lookup threw:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return {
+      success: false,
+      error: 'Unable to verify personnel status at this time. Password reset request rejected.',
+    };
+  }
 
   if (
     personnel &&
@@ -643,15 +710,26 @@ export async function initiateAdminPasswordReset(
     return { success: false, error: 'Cannot initiate password reset for a deactivated or terminated personnel account.' };
   }
 
+  // Identity-only lookup on 6-column public.profiles (never used for authorization).
   const adminClient = activeDeps.createSupabaseServiceClient();
-  const { data: profile } = await adminClient
-    .from('profiles')
-    .select('email, full_name, is_active')
-    .eq('id', targetUserId)
-    .maybeSingle();
+  let profile: { email?: string | null; full_name?: string | null } | null = null;
+  try {
+    const { data, error: profileErr } = await adminClient
+      .from('profiles')
+      .select('email, full_name')
+      .eq('id', targetUserId)
+      .maybeSingle();
 
-  if (profile && profile.is_active === false) {
-    return { success: false, error: 'Cannot initiate password reset for an inactive user profile.' };
+    if (profileErr) {
+      console.warn('[initiateAdminPasswordReset] Profile identity lookup warning:', profileErr.message);
+    } else {
+      profile = data;
+    }
+  } catch (err: unknown) {
+    console.warn(
+      '[initiateAdminPasswordReset] Profile identity lookup threw:',
+      err instanceof Error ? err.message : String(err)
+    );
   }
 
   // Authoritative registered account email resolution (Phase C340):
@@ -772,18 +850,26 @@ export async function createOrLinkUserAccount(
     return { success: false, error: 'Please provide a valid official email address.' };
   }
 
-  const role: UserRole = payload.role || 'Staff';
-  const dbRole = role === 'Super Admin' ? 'SUPER_ADMIN'
-    : role === 'Finance Manager' ? 'FINANCE_MANAGER'
-    : role === 'Finance Staff' ? 'FINANCE_STAFF'
-    : 'STAFF';
+  const resolvedRole = resolveCanonicalRoleToDbRole(payload.role);
+  if (!resolvedRole) {
+    return {
+      success: false,
+      error: `Invalid role. Must be one of: ${USER_ROLES.join(', ')}`,
+    };
+  }
+  const { role, dbRole } = resolvedRole;
 
   // 1. Check if user already exists in profiles (via service client to bypass RLS)
-  const { data: existingProfile } = await serviceClient
+  const { data: existingProfile, error: existingProfileErr } = await serviceClient
     .from('profiles')
     .select('id, email, full_name')
     .eq('email', normalizedEmail)
     .maybeSingle();
+
+  if (existingProfileErr) {
+    console.error('[createOrLinkUserAccount] Profile lookup failed:', existingProfileErr.message);
+    return { success: false, error: 'Unable to verify existing user identity at this time.' };
+  }
 
   let userId: string;
   let createdAuthUserId: string | null = null;
@@ -793,12 +879,17 @@ export async function createOrLinkUserAccount(
     userId = existingProfile.id;
 
     // Check if membership already exists in this tenant
-    const { data: existingMem } = await supabase
+    const { data: existingMem, error: existingMemErr } = await supabase
       .from('tenant_memberships')
       .select('id, role, status')
       .eq('tenant_id', tenantId)
       .eq('user_id', userId)
       .maybeSingle();
+
+    if (existingMemErr) {
+      console.error('[createOrLinkUserAccount] Membership lookup failed:', existingMemErr.message);
+      return { success: false, error: 'Unable to verify existing organization membership at this time.' };
+    }
 
     if (existingMem) {
       return {
@@ -837,13 +928,11 @@ export async function createOrLinkUserAccount(
 
     userId = createdAuthUserId;
 
+    // Option B: public.profiles is a 6-column global identity table (no role, tenant_id, or is_active).
     const { error: profileErr } = await serviceClient.from('profiles').insert({
       id: userId,
       email: normalizedEmail,
       full_name: trimmedName,
-      role: dbRole,
-      tenant_id: tenantId,
-      is_active: true,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     });
@@ -1104,9 +1193,9 @@ export async function revokeUserSessions(
 }
 
 /**
- * Permanently revoke user access to the portal (Fix 4, DEF-C219-06, C330E)
- * Sets tenant_memberships to suspended, profiles to inactive, and prevents recovery.
- * Note: Does NOT alter HR/payroll status in public.personnel.
+ * Permanently revoke user access to the portal (Fix 4, DEF-C219-06, Wave 2B-3B Option B)
+ * Authoritatively suspends tenant_memberships for the target tenant only.
+ * Does NOT write to public.profiles and does NOT alter HR/payroll status in public.personnel.
  */
 export async function revokeUserAccess(
   tenantId: string,
@@ -1114,6 +1203,10 @@ export async function revokeUserAccess(
   userId: string,
   reason?: string
 ): Promise<{ success: boolean; error?: string; message?: string }> {
+  if (!tenantId || !userId) {
+    return { success: false, error: 'Organization context and target user are required.' };
+  }
+
   // Prevent self-revocation
   if (userId === actor.id) {
     return { success: false, error: 'Cannot revoke access for your own account.' };
@@ -1122,43 +1215,48 @@ export async function revokeUserAccess(
   const supabase = await activeDeps.createServerClient();
 
   // Inspect target user membership; if Super Admin, require atomic governance (DEF-C219-01 & DEF-C219-03)
-  const { data: membership } = await supabase
+  const { data: membership, error: lookupErr } = await supabase
     .from('tenant_memberships')
     .select('role, status')
     .eq('tenant_id', tenantId)
     .eq('user_id', userId)
     .maybeSingle();
 
+  if (lookupErr) {
+    console.error('[revokeUserAccess] Membership lookup failed:', lookupErr.message);
+    return { success: false, error: 'Unable to verify user membership at this time.' };
+  }
+
+  if (!membership) {
+    return { success: false, error: 'User membership not found within this organization.' };
+  }
+
   if (membership?.role === 'SUPER_ADMIN' && membership?.status === 'active') {
     return executeAtomicSuperAdminGovernance(tenantId, actor, userId, 'revoke-access', undefined, reason);
   }
 
-  // 1. Suspend tenant membership
-  const { error: memErr } = await supabase
+  // 1. Authoritatively suspend tenant membership (tenant-scoped; never touches public.profiles)
+  const { data: updatedMembership, error: memErr } = await supabase
     .from('tenant_memberships')
     .update({ status: 'suspended', updated_at: new Date().toISOString() })
     .eq('user_id', userId)
-    .eq('tenant_id', tenantId);
+    .eq('tenant_id', tenantId)
+    .select('user_id, status')
+    .maybeSingle();
 
   if (memErr) {
-    return { success: false, error: memErr.message };
+    console.error('[revokeUserAccess] Membership suspension failed:', memErr.message);
+    return { success: false, error: 'Unable to revoke user access at this time.' };
   }
 
-  // 2. Mark profile as inactive using service client so RLS (profiles_own_update) does not block it (C330E)
-  const serviceClient = activeDeps.createSupabaseServiceClient();
-  const { error: profErr } = await serviceClient
-    .from('profiles')
-    .update({ is_active: false, updated_at: new Date().toISOString() })
-    .eq('id', userId);
-
-  if (profErr) {
-    console.warn('Warning: profile deactivation notice:', profErr.message);
+  if (!updatedMembership) {
+    return { success: false, error: 'User membership not found within this organization.' };
   }
 
   // Note (C330B): adminClient.auth.admin.signOut(userId, 'global') requires an active JWT;
   // tokenless session invalidation relies on C253 deferred database infrastructure.
 
-  // 3. Fail-closed audit logging (no credentials or tokens recorded)
+  // 2. Fail-closed audit logging (no credentials or tokens recorded)
   await recordFinanceAuditLogFailClosed({
     tenantId,
     action: 'REVOKE_USER_ACCESS',
@@ -1168,7 +1266,7 @@ export async function revokeUserAccess(
     actorRole: actor.role,
     reason: reason || 'Administrative access revocation and portal credential suspension',
     source: 'people_and_access',
-    newState: { status: 'suspended', is_active: false },
+    newState: { status: 'suspended' },
   });
 
   return {
@@ -1178,8 +1276,9 @@ export async function revokeUserAccess(
 }
 
 /**
- * Authoritatively reactivate a previously suspended or revoked user account (Fix 4, DEF-C219-06)
- * Note: Restores portal credentials without mutating HR/payroll employment contracts.
+ * Authoritatively reactivate a previously suspended or revoked user account (Fix 4, DEF-C219-06, Wave 2B-3B Option B)
+ * Restores tenant_memberships status to active for the target tenant only.
+ * Does NOT write to public.profiles and does NOT mutate HR/payroll employment contracts.
  */
 export async function reactivateUserAccess(
   tenantId: string,
@@ -1187,27 +1286,31 @@ export async function reactivateUserAccess(
   userId: string,
   reason?: string
 ): Promise<{ success: boolean; error?: string; message?: string }> {
+  if (!tenantId || !userId) {
+    return { success: false, error: 'Organization context and target user are required.' };
+  }
+
   const supabase = await activeDeps.createServerClient();
 
-  // 1. Restore tenant membership status to active
-  const { error: memErr } = await supabase
+  // 1. Restore tenant membership status to active (tenant-scoped; never touches public.profiles)
+  const { data: updatedMembership, error: memErr } = await supabase
     .from('tenant_memberships')
     .update({ status: 'active', updated_at: new Date().toISOString() })
     .eq('user_id', userId)
-    .eq('tenant_id', tenantId);
+    .eq('tenant_id', tenantId)
+    .select('user_id, status')
+    .maybeSingle();
 
   if (memErr) {
-    return { success: false, error: memErr.message };
+    console.error('[reactivateUserAccess] Membership reactivation failed:', memErr.message);
+    return { success: false, error: 'Unable to reactivate user access at this time.' };
   }
 
-  // 2. Mark profile as active using service client so RLS (profiles_own_update) does not block it
-  const serviceClient = activeDeps.createSupabaseServiceClient();
-  await serviceClient
-    .from('profiles')
-    .update({ is_active: true, updated_at: new Date().toISOString() })
-    .eq('id', userId);
+  if (!updatedMembership) {
+    return { success: false, error: 'User membership not found within this organization.' };
+  }
 
-  // 3. Fail-closed audit logging
+  // 2. Fail-closed audit logging
   await recordFinanceAuditLogFailClosed({
     tenantId,
     action: 'REACTIVATE_USER',
@@ -1217,14 +1320,14 @@ export async function reactivateUserAccess(
     actorRole: actor.role,
     reason: reason || 'Reactivated by Super Admin',
     source: 'people_and_access',
-    newState: { status: 'active', is_active: true },
+    newState: { status: 'active' },
   });
 
   return { success: true, message: 'User account and access permissions reactivated.' };
 }
 
 /**
- * Atomic Super Admin Governance Action Handler (Fix 3, DEF-C219-01, DEF-C219-02, DEF-C219-03)
+ * Atomic Super Admin Governance Action Handler (Fix 3, DEF-C219-01, DEF-C219-02, DEF-C219-03, Wave 2B-3B Option B)
  * Calls database RPC `demote_or_suspend_super_admin` which enforces transaction-scoped
  * advisory locks and verifies caller identity and Super Admin invariant.
  *
@@ -1238,22 +1341,43 @@ export async function executeAtomicSuperAdminGovernance(
   newRole?: string,
   reason?: string
 ): Promise<{ success: boolean; error?: string; message?: string }> {
+  let normalizedDbRole: string | null = null;
+  if (action === 'change-role') {
+    const resolved = resolveCanonicalRoleToDbRole(newRole);
+    if (!resolved || !(CANONICAL_DB_ROLES as readonly string[]).includes(resolved.dbRole)) {
+      return {
+        success: false,
+        error: `Invalid role. Must be one of: ${USER_ROLES.join(', ')}`,
+      };
+    }
+    normalizedDbRole = resolved.dbRole;
+  }
+
   // Preflight: Prevent self-demotion or self-suspension
-  if (targetUserId === actor.id && (action === 'suspend' || action === 'revoke-access' || (action === 'change-role' && newRole !== 'SUPER_ADMIN'))) {
+  if (
+    targetUserId === actor.id &&
+    (action === 'suspend' || action === 'revoke-access' || (action === 'change-role' && normalizedDbRole !== 'SUPER_ADMIN'))
+  ) {
     return { success: false, error: 'Cannot demote, suspend, or revoke access for your own Super Admin account.' };
   }
 
   const supabase = await activeDeps.createServerClient();
 
+  const rpcParams: Record<string, string | null> = {
+    p_tenant_id: tenantId,
+    p_user_id: targetUserId,
+    p_action: action,
+    p_new_role: normalizedDbRole,
+    p_actor_id: actor.id,
+  };
+  const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
+  if (trimmedReason) {
+    rpcParams.p_reason = trimmedReason;
+  }
+
   // Call PostgreSQL RPC with transaction-level advisory locks
   try {
-    const { data: rpcData, error: rpcErr } = await supabase.rpc('demote_or_suspend_super_admin', {
-      p_tenant_id: tenantId,
-      p_user_id: targetUserId,
-      p_action: action,
-      p_new_role: newRole || null,
-      p_actor_id: actor.id,
-    });
+    const { data: rpcData, error: rpcErr } = await supabase.rpc('demote_or_suspend_super_admin', rpcParams);
 
     if (rpcErr) {
       if (rpcErr.message.includes('CANNOT_REMOVE_LAST_SUPER_ADMIN')) {
@@ -1262,8 +1386,19 @@ export async function executeAtomicSuperAdminGovernance(
       if (rpcErr.message.includes('CANNOT_DEMOTE_SELF')) {
         return { success: false, error: 'Cannot demote, suspend, or revoke access for your own Super Admin account.' };
       }
-      if (rpcErr.message.includes('UNAUTHORIZED') || rpcErr.message.includes('UNAUTHENTICATED') || rpcErr.message.includes('FORGED_ACTOR_IDENTITY')) {
+      if (
+        rpcErr.message.includes('UNAUTHORIZED') ||
+        rpcErr.message.includes('UNAUTHENTICATED') ||
+        rpcErr.message.includes('FORGED_ACTOR_IDENTITY') ||
+        rpcErr.message.includes('ACTOR_REQUIRED')
+      ) {
         return { success: false, error: `Governance operation rejected: ${rpcErr.message}` };
+      }
+      if (rpcErr.message.includes('INVALID_ROLE') || rpcErr.message.includes('INVALID_ARGUMENT') || rpcErr.message.includes('UNSUPPORTED_ACTION')) {
+        return { success: false, error: `Governance operation rejected: ${rpcErr.message}` };
+      }
+      if (rpcErr.message.includes('USER_NOT_FOUND')) {
+        return { success: false, error: 'User membership not found within this organization.' };
       }
       // Fail closed when RPC fails or is unapplied
       return {
@@ -1275,7 +1410,7 @@ export async function executeAtomicSuperAdminGovernance(
     if (rpcData?.success) {
       // Note (C330B): adminClient.auth.admin.signOut(userId, 'global') requires an active JWT;
       // tokenless session invalidation relies on C253 deferred database infrastructure.
-      return { success: true, message: `Action ${action} executed successfully via atomic database RPC.${reason ? ' (' + reason + ')' : ''}` };
+      return { success: true, message: `Action ${action} executed successfully via atomic database RPC.${trimmedReason ? ' (' + trimmedReason + ')' : ''}` };
     }
 
     return {

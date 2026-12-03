@@ -263,8 +263,8 @@ async function main() {
     '@/types/auth': typesAuth,
   });
 
-  // 1. Membership update succeeds; profile update succeeds
-  await test('1. Membership + profile mirror both succeed -> HTTP 200, profileSynced: true, truthful audit & exact call order', async () => {
+  // 1. Authoritative membership update succeeds without profile mirror write (Option B)
+  await test('1. Membership update succeeds -> HTTP 200, zero profiles.update writes, no false profileSynced claim, truthful audit', async () => {
     resetHarness();
     membershipUpdateResponse = { data: { user_id: 'user-target-1', role: 'FACILITATOR' }, error: null };
 
@@ -279,31 +279,29 @@ async function main() {
 
     assert.strictEqual(res.status, 200);
     assert.strictEqual(body.success, true);
-    assert.strictEqual(body.profileSynced, true);
+    assert.strictEqual(body.profileSynced, undefined, 'Option B must not falsely report profile synchronization');
     assert.strictEqual(body.warning, undefined);
     assert.deepStrictEqual(callOrder, [
       'membership:select',
       'membership:update',
-      'profiles:update',
       'audit:CHANGE_USER_ROLE',
     ]);
     assert(hasEqPair(membershipSelectEqs, 'user_id', 'user-target-1'));
     assert(hasEqPair(membershipSelectEqs, 'tenant_id', 'tenant-auth-1'));
     assert(hasEqPair(membershipUpdateEqs, 'user_id', 'user-target-1'));
     assert(hasEqPair(membershipUpdateEqs, 'tenant_id', 'tenant-auth-1'));
-    assert(hasEqPair(profileUpdateEqs, 'id', 'user-target-1'));
+    assert.strictEqual(profileUpdateEqs.length, 0, 'Option B: must not call profiles.update');
+    assert.strictEqual(profileUpdatePayloads.length, 0, 'Option B: must not write profiles.role');
     assert.strictEqual(membershipUpdatePayloads[0].role, 'FACILITATOR');
-    assert.strictEqual(profileUpdatePayloads[0].role, 'FACILITATOR');
     assert.strictEqual(auditEntries.length, 1);
     assert.strictEqual(auditEntries[0].tenantId, 'tenant-auth-1');
     assert.strictEqual(auditEntries[0].entityId, 'user-target-1');
     assert.strictEqual(auditEntries[0].newState.role, 'Facilitator');
     assert.strictEqual(auditEntries[0].newState.dbRole, 'FACILITATOR');
-    assert.strictEqual(auditEntries[0].newState.profileSynced, true);
   });
 
-  // 2a. Membership update succeeds; profile update returns error
-  await test('2a. Membership succeeds + profile mirror returns { error } -> HTTP 200, profileSynced: false, warning, truthful audit, no rollback, no DB error leak', async () => {
+  // 2a. Membership update succeeds even when profiles.update would return DB error (never invoked under Option B)
+  await test('2a. Membership succeeds while profiles.update is armed with error -> HTTP 200, profiles.update never called, no rollback, no DB error leak', async () => {
     resetHarness();
     membershipUpdateResponse = { data: { user_id: 'user-target-2', role: 'FINANCE_VIEWER' }, error: null };
     profileUpdateResponse = { error: { message: 'PG_INTERNAL_PROFILE_COL_ERR_XYZ' } };
@@ -320,26 +318,23 @@ async function main() {
 
     assert.strictEqual(res.status, 200);
     assert.strictEqual(body.success, true);
-    assert.strictEqual(body.profileSynced, false);
-    assert(typeof body.warning === 'string' && body.warning.length > 0, 'Must include warning');
+    assert.strictEqual(body.profileSynced, undefined);
     assert(!rawJson.includes('PG_INTERNAL_PROFILE_COL_ERR_XYZ'), 'Must not leak raw DB error');
     assert.strictEqual(membershipUpdatePayloads.length, 1, 'Must NOT attempt blind rollback of tenant_memberships');
+    assert.strictEqual(profileUpdatePayloads.length, 0, 'Option B: must never write profiles.role');
     assert.deepStrictEqual(callOrder, [
       'membership:select',
       'membership:update',
-      'profiles:update',
       'audit:CHANGE_USER_ROLE',
     ]);
     assert.strictEqual(auditEntries.length, 1);
     assert.strictEqual(auditEntries[0].entityId, 'user-target-2');
     assert.strictEqual(auditEntries[0].newState.role, 'Finance Viewer');
     assert.strictEqual(auditEntries[0].newState.dbRole, 'FINANCE_VIEWER');
-    assert.strictEqual(auditEntries[0].newState.profileSynced, false);
-    assert(auditEntries[0].reason.toLowerCase().includes('profile mirror'), 'Audit reason must note mirror sync failure');
   });
 
-  // 2b. Membership update succeeds; profile update throws exception
-  await test('2b. Membership succeeds + profile mirror throws -> HTTP 200, profileSynced: false, warning, no rollback, no exception leak', async () => {
+  // 2b. Membership update succeeds even when profiles.update would throw (never invoked under Option B)
+  await test('2b. Membership succeeds while profiles.update is armed to throw -> HTTP 200, profiles.update never called, no rollback, no exception leak', async () => {
     resetHarness();
     membershipUpdateResponse = { data: { user_id: 'user-target-3', role: 'STUDENT' }, error: null };
     profileUpdateThrows = new Error('SENSITIVE_SERVICE_KEY_OR_SOCKET_TRACE');
@@ -356,12 +351,11 @@ async function main() {
 
     assert.strictEqual(res.status, 200);
     assert.strictEqual(body.success, true);
-    assert.strictEqual(body.profileSynced, false);
-    assert(typeof body.warning === 'string' && body.warning.length > 0);
+    assert.strictEqual(body.profileSynced, undefined);
     assert(!rawJson.includes('SENSITIVE_SERVICE_KEY_OR_SOCKET_TRACE'), 'Must not leak thrown exception text');
     assert.strictEqual(membershipUpdatePayloads.length, 1, 'Must NOT attempt blind rollback');
+    assert.strictEqual(profileUpdatePayloads.length, 0, 'Option B: must never write profiles.role');
     assert.strictEqual(auditEntries.length, 1);
-    assert.strictEqual(auditEntries[0].newState.profileSynced, false);
   });
 
   // 3. Membership update fails
@@ -411,35 +405,32 @@ async function main() {
     assert.strictEqual(auditEntries.length, 0);
   });
 
-  // 5a & 5b. Audit helper fails after authoritative membership update (both profileSynced true & false)
-  await test('5. Audit failure after authoritative membership update -> sanitized HTTP 500, authoritativeRoleUpdated: true, accurate profileSynced, no rollback claim', async () => {
-    for (const mirrorOk of [true, false]) {
-      resetHarness();
-      membershipUpdateResponse = { data: { user_id: 'user-target-5', role: 'FINANCE_MANAGER' }, error: null };
-      profileUpdateResponse = mirrorOk ? { error: null } : { error: { message: 'MIRROR_FAIL_XYZ' } };
-      auditThrows = new Error('AUDIT_TABLE_LOCK_TIMEOUT_999');
+  // 5. Audit helper fails after authoritative membership update
+  await test('5. Audit failure after authoritative membership update -> sanitized HTTP 500, authoritativeRoleUpdated: true, no profile write, no rollback claim', async () => {
+    resetHarness();
+    membershipUpdateResponse = { data: { user_id: 'user-target-5', role: 'FINANCE_MANAGER' }, error: null };
+    auditThrows = new Error('AUDIT_TABLE_LOCK_TIMEOUT_999');
 
-      const res = await usersRouteMod.PATCH(
-        makeRequest('http://localhost/api/admin/users', {
-          action: 'change-role',
-          userId: 'user-target-5',
-          role: 'Finance Manager',
-        })
-      );
-      const body = await res.json();
-      const rawJson = JSON.stringify(body);
+    const res = await usersRouteMod.PATCH(
+      makeRequest('http://localhost/api/admin/users', {
+        action: 'change-role',
+        userId: 'user-target-5',
+        role: 'Finance Manager',
+      })
+    );
+    const body = await res.json();
+    const rawJson = JSON.stringify(body);
 
-      assert.strictEqual(res.status, 500);
-      assert.strictEqual(body.success, false);
-      assert.strictEqual(body.code, 'AUDIT_LOG_FAILED_AFTER_ROLE_UPDATE');
-      assert.strictEqual(body.authoritativeRoleUpdated, true);
-      assert.strictEqual(body.profileSynced, mirrorOk);
-      assert(!rawJson.includes('AUDIT_TABLE_LOCK_TIMEOUT_999'), 'Must not leak audit DB internals');
-      assert(!rawJson.includes('MIRROR_FAIL_XYZ'), 'Must not leak profile DB internals');
-      assert(!String(body.error).toLowerCase().includes('rolled back'), 'Must not imply rollback');
-      assert(!String(body.error).toLowerCase().includes('unchanged'), 'Must not claim role was unchanged');
-      assert.strictEqual(membershipUpdatePayloads.length, 1, 'Must NOT attempt blind rollback');
-    }
+    assert.strictEqual(res.status, 500);
+    assert.strictEqual(body.success, false);
+    assert.strictEqual(body.code, 'AUDIT_LOG_FAILED_AFTER_ROLE_UPDATE');
+    assert.strictEqual(body.authoritativeRoleUpdated, true);
+    assert.strictEqual(body.profileSynced, undefined);
+    assert.strictEqual(profileUpdatePayloads.length, 0, 'Option B: must not write profiles.role');
+    assert(!rawJson.includes('AUDIT_TABLE_LOCK_TIMEOUT_999'), 'Must not leak audit DB internals');
+    assert(!String(body.error).toLowerCase().includes('rolled back'), 'Must not imply rollback');
+    assert(!String(body.error).toLowerCase().includes('unchanged'), 'Must not claim role was unchanged');
+    assert.strictEqual(membershipUpdatePayloads.length, 1, 'Must NOT attempt blind rollback');
   });
 
   // 6. Active Super Admin demotion uses atomic RPC path unchanged
@@ -493,9 +484,9 @@ async function main() {
       );
       const body = await res.json();
       assert.strictEqual(res.status, 200);
-      assert.strictEqual(body.profileSynced, true);
+      assert.strictEqual(body.profileSynced, undefined);
       assert.strictEqual(membershipUpdatePayloads[0].role, expectedDbRole);
-      assert.strictEqual(profileUpdatePayloads[0].role, expectedDbRole);
+      assert.strictEqual(profileUpdatePayloads.length, 0, 'Option B: must not write profiles.role');
     }
 
     resetHarness();

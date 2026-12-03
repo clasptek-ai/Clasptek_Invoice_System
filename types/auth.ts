@@ -43,6 +43,49 @@ export const CANONICAL_ROLES: Record<string, UserRole> = {
   STUDENT: 'Student',
 };
 
+export const CANONICAL_TO_DB_ROLE: Record<UserRole, string> = {
+  'Super Admin': 'SUPER_ADMIN',
+  'Finance Manager': 'FINANCE_MANAGER',
+  'Finance Staff': 'FINANCE_STAFF',
+  'Finance Viewer': 'FINANCE_VIEWER',
+  'Staff': 'STAFF',
+  'Facilitator': 'FACILITATOR',
+  'Student': 'STUDENT',
+};
+
+export const CANONICAL_DB_ROLES = [
+  'SUPER_ADMIN',
+  'FINANCE_MANAGER',
+  'FINANCE_STAFF',
+  'FINANCE_VIEWER',
+  'STAFF',
+  'FACILITATOR',
+  'STUDENT',
+] as const;
+
+export type CanonicalDbRole = (typeof CANONICAL_DB_ROLES)[number];
+
+/**
+ * Strict canonical 7-role normalizer for authoritative write paths.
+ * Accepts canonical display roles (e.g. "Finance Viewer") and canonical DB role codes
+ * (e.g. "FINANCE_VIEWER"), returning null for missing, empty, or unrecognized roles.
+ * Never silently defaults to STAFF.
+ */
+export function resolveCanonicalRoleToDbRole(
+  rawRole: unknown
+): { role: UserRole; dbRole: CanonicalDbRole } | null {
+  if (typeof rawRole !== 'string') return null;
+  const trimmed = rawRole.trim();
+  if (!trimmed) return null;
+  const normalizedKey = trimmed.toUpperCase().replace(/[\s-]+/g, '_');
+  const canonicalRole =
+    CANONICAL_ROLES[normalizedKey] ?? CANONICAL_ROLES[trimmed.toUpperCase()];
+  if (!canonicalRole) return null;
+  const dbRole = CANONICAL_TO_DB_ROLE[canonicalRole] as CanonicalDbRole | undefined;
+  if (!dbRole) return null;
+  return { role: canonicalRole, dbRole };
+}
+
 export function normalizeRole(rawRole: string | null | undefined): UserRole {
   if (!rawRole) return 'Staff';
   const clean = rawRole.trim().toUpperCase().replace(/[\s-]+/g, '_');
