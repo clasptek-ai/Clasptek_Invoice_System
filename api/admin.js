@@ -30,9 +30,10 @@ const {
  * - Never echoes credentials or secret keys in errors.
  */
 function resolveCredentials() {
-  const { supabaseUrl, secretKey } = resolveSupabaseConfig();
+  const { supabaseUrl, secretKey, anonKey } = resolveSupabaseConfig();
   const validatedUrl = validateSupabaseUrlGuard(supabaseUrl, 'SUPABASE_URL');
   const trimmedKey = (secretKey || '').trim();
+  const trimmedAnonKey = (anonKey || '').trim();
 
   if (!trimmedKey) {
     throw new Error(
@@ -43,6 +44,8 @@ function resolveCredentials() {
 
   return {
     secretKey: trimmedKey,
+    anonKey: trimmedAnonKey,
+    authApiKey: trimmedAnonKey || trimmedKey,
     supabaseUrl: validatedUrl.replace(/\/+$/, '')
   };
 }
@@ -70,7 +73,16 @@ function resolveGuardedCredentialsOrRespond(res) {
   }
 }
 
+let _testHttpsInterceptor = null;
+
+function setTestHttpsInterceptor(fn) {
+  _testHttpsInterceptor = fn;
+}
+
 function httpsRequest(url, options = {}, payload = null) {
+  if (typeof _testHttpsInterceptor === 'function') {
+    return Promise.resolve(_testHttpsInterceptor(url, options, payload));
+  }
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const resolvedPayload = payload !== null ? payload : (options.body || null);
@@ -109,6 +121,152 @@ function httpsRequest(url, options = {}, payload = null) {
 function isValidUuid(str) {
   if (typeof str !== 'string') return false;
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str.trim());
+}
+
+const CANONICAL_DB_ROLES = new Set([
+  'SUPER_ADMIN',
+  'FINANCE_MANAGER',
+  'FINANCE_STAFF',
+  'FINANCE_VIEWER',
+  'STAFF',
+  'FACILITATOR',
+  'STUDENT'
+]);
+
+function normalizeCanonicalDbRole(rawRole) {
+  if (typeof rawRole !== 'string') return null;
+  const norm = rawRole.trim().toUpperCase().replace(/\s+/g, '_');
+  return CANONICAL_DB_ROLES.has(norm) ? norm : null;
+}
+
+/**
+ * Constant-time UTF-8 string comparison (prevents timing side-channels on webhook secrets).
+ */
+function timingSafeStringEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length === 0 || b.length === 0) {
+    return false;
+  }
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * H10C / DEC-H10C-01 & M1 D6/D7:
+ * Resolves caller membership strictly under the caller's validated authenticated JWT
+ * (never service_role on public.tenant_memberships, never tenants?limit=1 fallback).
+ * Enforces explicit tenant selection for multi-tenant callers and fails closed.
+ */
+async function resolveAuthenticatedCallerMembership({
+  supabaseUrl,
+  authApiKey,
+  userToken,
+  callerUserId,
+  requestedTenantId,
+  allowedRoles
+}) {
+  let memberRes;
+  try {
+    memberRes = await httpsRequest(
+      `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${encodeURIComponent(callerUserId)}&status=eq.active&select=role,tenant_id,status`,
+      {
+        method: 'GET',
+        headers: {
+          'apikey': authApiKey,
+          'Authorization': `Bearer ${userToken}`
+        }
+      }
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: 503,
+      code: 'MEMBERSHIP_LOOKUP_FAILED',
+      error: 'Unable to verify organization membership at this time.'
+    };
+  }
+
+  if (memberRes.status !== 200 || !Array.isArray(memberRes.body) || memberRes.body.length === 0) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'NO_ACTIVE_MEMBERSHIP',
+      error: 'Forbidden: No active organization membership found for this account.'
+    };
+  }
+
+  const activeMemberships = memberRes.body.filter(
+    m => m && String(m.status || 'active').toLowerCase() === 'active' && isValidUuid(m.tenant_id)
+  );
+  if (activeMemberships.length === 0) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'NO_ACTIVE_MEMBERSHIP',
+      error: 'Forbidden: No active organization membership found for this account.'
+    };
+  }
+
+  const reqTenant =
+    typeof requestedTenantId === 'string' && requestedTenantId.trim() ? requestedTenantId.trim() : null;
+
+  let chosen = null;
+  if (reqTenant) {
+    if (!isValidUuid(reqTenant)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: 'INVALID_TENANT_ID',
+        error: 'Validation Error: x-tenant-id must be a valid UUID.'
+      };
+    }
+    chosen = activeMemberships.find(m => String(m.tenant_id).trim() === reqTenant);
+    if (!chosen) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'TENANT_MISMATCH',
+        error: 'Forbidden: Caller is not an active member of the requested tenant.'
+      };
+    }
+  } else if (activeMemberships.length === 1) {
+    chosen = activeMemberships[0];
+  } else {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'TENANT_SELECTION_REQUIRED',
+      error: 'Explicit x-tenant-id header is required for multi-tenant accounts.'
+    };
+  }
+
+  const resolvedRole = normalizeCanonicalDbRole(chosen.role);
+  if (!resolvedRole) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'INVALID_ROLE',
+      error: 'Forbidden: Unrecognized organization role.'
+    };
+  }
+
+  if (Array.isArray(allowedRoles) && allowedRoles.length > 0 && !allowedRoles.includes(resolvedRole)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'FORBIDDEN_ROLE',
+      error: 'Forbidden: Caller does not possess required administrative authorization.'
+    };
+  }
+
+  return {
+    ok: true,
+    role: resolvedRole,
+    tenantId: String(chosen.tenant_id).trim()
+  };
 }
 
 function validatePasswordPolicy(password) {
@@ -242,9 +400,9 @@ async function allocateAuthoritativePersonnelId(supabaseUrl, secretKey, tenantId
 async function handleProvisionUser(req, res, body) {
   const creds = resolveGuardedCredentialsOrRespond(res);
   if (!creds) return;
-  const { secretKey, supabaseUrl } = creds;
+  const { secretKey, authApiKey, supabaseUrl } = creds;
 
-  const authHeader = req.headers['authorization'] || '';
+  const authHeader = req.headers['authorization'] || req.headers['Authorization'] || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   if (!token || token.split('.').length !== 3) {
@@ -257,7 +415,7 @@ async function handleProvisionUser(req, res, body) {
   try {
     const userRes = await httpsRequest(
       `${supabaseUrl}/auth/v1/user`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${token}` } }
+      { method: 'GET', headers: { 'apikey': authApiKey, 'Authorization': `Bearer ${token}` } }
     );
     if (userRes.status === 200 && userRes.body && userRes.body.id) {
       callerUser = userRes.body;
@@ -274,58 +432,39 @@ async function handleProvisionUser(req, res, body) {
     return res.end(JSON.stringify({ error: 'Unauthorized: Token is expired or invalid.' }));
   }
 
-  // Authoritative Role & Tenant Resolution
-  let callerRole = null;
-  let callerTenantId = null;
+  // Authoritative Role & Tenant Resolution via authenticated caller JWT (M1 D6/D7 + DEC-H10C-01)
+  const requestedTenantId =
+    req.headers['x-tenant-id'] || req.headers['X-Tenant-Id'] || body.tenantId || body.tenant_id || null;
+  const callerAuth = await resolveAuthenticatedCallerMembership({
+    supabaseUrl,
+    authApiKey,
+    userToken: token,
+    callerUserId: callerUser.id,
+    requestedTenantId,
+    allowedRoles: ['SUPER_ADMIN']
+  });
 
-  try {
-    const memberRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${callerUser.id}&status=eq.active&select=role,tenant_id,status`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-
-    if (Array.isArray(memberRes.body) && memberRes.body.length > 0) {
-      const activeSuperAdmin = memberRes.body.find(m => String(m.role || '').toUpperCase() === 'SUPER_ADMIN');
-      const activeMember = activeSuperAdmin || memberRes.body[0];
-      callerRole = String(activeMember.role || '').toUpperCase();
-      callerTenantId = activeMember.tenant_id;
-    }
-  } catch (_) {}
-
-  if (callerRole !== 'SUPER_ADMIN') {
-    res.statusCode = 403;
+  if (!callerAuth.ok) {
+    res.statusCode = callerAuth.statusCode;
     res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: 'Forbidden: Caller does not possess active SUPER_ADMIN authorization.' }));
+    return res.end(JSON.stringify({ error: callerAuth.error, code: callerAuth.code }));
   }
 
-  if (!callerTenantId || !isValidUuid(callerTenantId)) {
-    try {
-      const tenantRes = await httpsRequest(
-        `${supabaseUrl}/rest/v1/tenants?limit=1&select=id`,
-        { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-      );
-      if (Array.isArray(tenantRes.body) && tenantRes.body.length > 0) {
-        callerTenantId = tenantRes.body[0].id;
-      }
-    } catch (_) {}
-  }
+  const callerRole = callerAuth.role;
+  const authoritativeTenantId = callerAuth.tenantId;
 
-  const authoritativeTenantId = callerTenantId;
-
-  // Validation
-  const {
-    email,
-    password,
-    fullName,
-    role,
-    employeeType,
-    department,
-    designation,
-    monthlySalary,
-    hourlyRate,
-    phone,
-    employeeId: requestedEmployeeId
-  } = body;
+  // Accept both API camelCase and legacy HTML snake_case payload keys
+  const email = body.email;
+  const password = body.password;
+  const fullName = body.fullName || body.full_name;
+  const role = body.role || body.user_role;
+  const employeeType = body.employeeType || body.employee_type;
+  const department = body.department;
+  const designation = body.designation || body.job_title;
+  const monthlySalary = body.monthlySalary !== undefined ? body.monthlySalary : body.basic_pay;
+  const hourlyRate = body.hourlyRate !== undefined ? body.hourlyRate : body.facilitator_rate;
+  const phone = body.phone;
+  const requestedEmployeeId = body.employeeId || body.employee_id;
 
   if (!email || typeof email !== 'string' || !email.includes('@')) {
     res.statusCode = 400;
@@ -341,9 +480,9 @@ async function handleProvisionUser(req, res, body) {
     return res.end(JSON.stringify({ error: 'Validation Error: Full name must be at least 2 characters long.' }));
   }
 
-  const allowedRoles = ['SUPER_ADMIN', 'FINANCE_MANAGER', 'STAFF', 'FINANCE_STAFF', 'FACILITATOR', 'FINANCE_VIEWER'];
-  const normalizedRole = String(role || '').toUpperCase().replace(/\s+/g, '_');
-  if (!allowedRoles.includes(normalizedRole)) {
+  const allowedRoles = ['SUPER_ADMIN', 'FINANCE_MANAGER', 'STAFF', 'FINANCE_STAFF', 'FACILITATOR', 'FINANCE_VIEWER', 'STUDENT'];
+  const normalizedRole = normalizeCanonicalDbRole(role);
+  if (!normalizedRole || !allowedRoles.includes(normalizedRole)) {
     res.statusCode = 400;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({ error: `Validation Error: Invalid role "${role}". Allowed: ${allowedRoles.join(', ')}` }));
@@ -362,6 +501,31 @@ async function handleProvisionUser(req, res, body) {
     res.statusCode = 400;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({ error: `Validation Error: ${passCheck.message}` }));
+  }
+
+  // Pre-check for duplicate email in public.profiles (M1 D5: service_role SELECT allowed)
+  let existingProfile = null;
+  try {
+    const profLookup = await httpsRequest(
+      `${supabaseUrl}/rest/v1/profiles?email=eq.${encodeURIComponent(normalizedEmail)}&select=id,email`,
+      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
+    );
+    if (profLookup.status === 200 && Array.isArray(profLookup.body) && profLookup.body.length > 0) {
+      existingProfile = profLookup.body[0];
+    }
+  } catch (err) {
+    res.statusCode = 503;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ error: 'Unable to verify existing user identity at this time.', code: 'IDENTITY_LOOKUP_FAILED' }));
+  }
+
+  if (existingProfile) {
+    res.statusCode = 409;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: `A user account with email "${normalizedEmail}" already exists in the system.`,
+      code: 'USER_EXISTS'
+    }));
   }
 
   // Pre-check for duplicate email in auth.users
@@ -393,8 +557,12 @@ async function handleProvisionUser(req, res, body) {
     return res.end(JSON.stringify({ error: `Failed to allocate sequential employee ID: ${err.message}` }));
   }
 
-  // Step 1: Create auth user
+  // Step 1: Create genuine auth user (track strictly whether created by THIS operation — DEC-H10C-07)
   let createdAuthUser = null;
+  let createdAuthUserByThisOp = false;
+  let createdProfileId = null;
+  let createdPersonnelId = null;
+
   try {
     const createAuthRes = await httpsRequest(
       `${supabaseUrl}/auth/v1/admin/users`,
@@ -404,11 +572,7 @@ async function handleProvisionUser(req, res, body) {
         password: password,
         email_confirm: true,
         user_metadata: {
-          full_name: fullName.trim(),
-          role: normalizedRole,
-          employee_type: normalizedType,
-          employee_id: allocatedEmployeeId,
-          tenant_id: authoritativeTenantId
+          full_name: fullName.trim()
         }
       }
     );
@@ -422,25 +586,95 @@ async function handleProvisionUser(req, res, body) {
     }
 
     createdAuthUser = createAuthRes.body;
+    createdAuthUserByThisOp = true;
   } catch (err) {
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({ error: `Auth API communication error: ${err.message}` }));
   }
 
-  // Rollback helper
-  const rollback = async (stage) => {
-    if (createdAuthUser && createdAuthUser.id) {
+  // Safe compensation helper (DEC-H10C-07): compensates ONLY records created by this operation
+  const compensate = async () => {
+    const rollbackErrors = [];
+    if (createdPersonnelId) {
       try {
-        await httpsRequest(
+        const pDel = await httpsRequest(
+          `${supabaseUrl}/rest/v1/personnel?id=eq.${encodeURIComponent(createdPersonnelId)}&tenant_id=eq.${authoritativeTenantId}`,
+          { method: 'DELETE', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}`, 'Prefer': 'return=minimal' } }
+        );
+        if (pDel.status >= 400) rollbackErrors.push(`personnel_delete_${pDel.status}`);
+      } catch (e) { rollbackErrors.push(`personnel_delete_${e.message}`); }
+    }
+    if (createdProfileId) {
+      try {
+        // M1 D5: service_role retains DELETE on public.profiles
+        const prDel = await httpsRequest(
+          `${supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(createdProfileId)}`,
+          { method: 'DELETE', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}`, 'Prefer': 'return=minimal' } }
+        );
+        if (prDel.status >= 400) rollbackErrors.push(`profile_delete_${prDel.status}`);
+      } catch (e) { rollbackErrors.push(`profile_delete_${e.message}`); }
+    }
+    if (createdAuthUserByThisOp && createdAuthUser && createdAuthUser.id) {
+      try {
+        const aDel = await httpsRequest(
           `${supabaseUrl}/auth/v1/admin/users/${createdAuthUser.id}`,
           { method: 'DELETE', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
         );
-      } catch (_) {}
+        if (aDel.status >= 400 && aDel.status !== 404) rollbackErrors.push(`auth_delete_${aDel.status}`);
+      } catch (e) { rollbackErrors.push(`auth_delete_${e.message}`); }
     }
+    return rollbackErrors;
   };
 
-  // Step 2: Insert into public.personnel
+  // Step 2: Synchronize 6-column global public.profiles (Option B + M1 D5: service_role INSERT)
+  const nowIso = new Date().toISOString();
+  try {
+    const profileInsertRes = await httpsRequest(
+      `${supabaseUrl}/rest/v1/profiles`,
+      {
+        method: 'POST',
+        headers: {
+          'apikey': secretKey,
+          'Authorization': `Bearer ${secretKey}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'return=minimal'
+        }
+      },
+      {
+        id: createdAuthUser.id,
+        email: normalizedEmail,
+        full_name: fullName.trim(),
+        created_at: nowIso,
+        updated_at: nowIso
+      }
+    );
+
+    if (profileInsertRes.status >= 400) {
+      const rbErrs = await compensate();
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: rbErrs.length > 0
+          ? `CRITICAL_PARTIAL_FAILURE: Profile creation failed and compensation encountered errors (${rbErrs.join(', ')}). Manual recovery required.`
+          : 'Database error: Failed to synchronize global profile record.',
+        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PROFILE_SYNC_FAILED'
+      }));
+    }
+    createdProfileId = createdAuthUser.id;
+  } catch (err) {
+    const rbErrs = await compensate();
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: rbErrs.length > 0
+        ? `CRITICAL_PARTIAL_FAILURE: Profile sync threw (${err.message}) and compensation failed (${rbErrs.join(', ')}).`
+        : `Internal error synchronizing profile: ${err.message}`,
+      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PROFILE_SYNC_FAILED'
+    }));
+  }
+
+  // Step 3: Insert into public.personnel
   const personnelId = `pers_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   let createdPersonnel = null;
 
@@ -474,54 +708,89 @@ async function handleProvisionUser(req, res, body) {
     );
 
     if (persInsertRes.status >= 400) {
-      await rollback('personnel_insert_failed');
+      const rbErrs = await compensate();
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json');
-      return res.end(JSON.stringify({ error: 'Database error: Failed to create personnel record.', details: persInsertRes.body }));
+      return res.end(JSON.stringify({
+        error: rbErrs.length > 0
+          ? `CRITICAL_PARTIAL_FAILURE: Personnel creation failed and compensation failed (${rbErrs.join(', ')}).`
+          : 'Database error: Failed to create personnel record.',
+        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PERSONNEL_INSERT_FAILED'
+      }));
     }
 
+    createdPersonnelId = personnelId;
     createdPersonnel = Array.isArray(persInsertRes.body) ? persInsertRes.body[0] : persInsertRes.body;
   } catch (err) {
-    await rollback('personnel_insert_exception');
+    const rbErrs = await compensate();
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: `Internal error creating personnel record: ${err.message}` }));
+    return res.end(JSON.stringify({
+      error: rbErrs.length > 0
+        ? `CRITICAL_PARTIAL_FAILURE: Personnel insert threw (${err.message}) and compensation failed (${rbErrs.join(', ')}).`
+        : `Internal error creating personnel record: ${err.message}`,
+      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PERSONNEL_INSERT_FAILED'
+    }));
   }
 
-  // Step 3: Insert into public.tenant_memberships
-  const membershipId = `tm_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  // Step 4: Insert into public.tenant_memberships via AUTHENTICATED caller JWT (M1 D6 + companion RLS; NEVER swallowed!)
   try {
-    await httpsRequest(
+    const memInsertRes = await httpsRequest(
       `${supabaseUrl}/rest/v1/tenant_memberships`,
       {
         method: 'POST',
         headers: {
-          'apikey': secretKey,
-          'Authorization': `Bearer ${secretKey}`,
-          'Content-Type': 'application/json'
+          'apikey': authApiKey,
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'return=minimal'
         }
       },
       {
-        id: membershipId,
         tenant_id: authoritativeTenantId,
         user_id: createdAuthUser.id,
         role: normalizedRole,
-        status: 'active'
+        status: 'active',
+        created_at: nowIso,
+        updated_at: nowIso
       }
     );
-  } catch (_) {}
 
-  // Step 4: Audit log
+    if (memInsertRes.status >= 400) {
+      const rbErrs = await compensate();
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: rbErrs.length > 0
+          ? `CRITICAL_PARTIAL_FAILURE: Membership creation failed and compensation failed (${rbErrs.join(', ')}).`
+          : 'Database error: Failed to create organization membership record.',
+        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'MEMBERSHIP_INSERT_FAILED'
+      }));
+    }
+  } catch (err) {
+    const rbErrs = await compensate();
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: rbErrs.length > 0
+        ? `CRITICAL_PARTIAL_FAILURE: Membership insert threw (${err.message}) and compensation failed (${rbErrs.join(', ')}).`
+        : `Internal error creating organization membership: ${err.message}`,
+      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'MEMBERSHIP_INSERT_FAILED'
+    }));
+  }
+
+  // Step 5: Fail-closed audit log (M1 D1: authenticated INSERT with Prefer: return=minimal)
   try {
     const auditId = `aud_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    await httpsRequest(
+    const auditRes = await httpsRequest(
       `${supabaseUrl}/rest/v1/finance_audit_log`,
       {
         method: 'POST',
         headers: {
-          'apikey': secretKey,
-          'Authorization': `Bearer ${secretKey}`,
-          'Content-Type': 'application/json'
+          'apikey': authApiKey,
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'return=minimal'
         }
       },
       {
@@ -537,13 +806,29 @@ async function handleProvisionUser(req, res, body) {
         reason: `Admin provisioned user ${fullName.trim()} (${allocatedEmployeeId}) with role ${normalizedRole}.`
       }
     );
-  } catch (_) {}
+    if (auditRes.status >= 400) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'Provisioning persisted, but authoritative security audit logging failed. Verify audit trail before proceeding.',
+        code: 'AUDIT_LOG_FAILED_AFTER_PROVISION'
+      }));
+    }
+  } catch (err) {
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: `Authoritative security audit logging failed: ${err.message}`,
+      code: 'AUDIT_LOG_FAILED_AFTER_PROVISION'
+    }));
+  }
 
   res.statusCode = 201;
   res.setHeader('Content-Type', 'application/json');
   return res.end(JSON.stringify({
     success: true,
     message: `User ${fullName.trim()} (${allocatedEmployeeId}) provisioned successfully with role ${normalizedRole}.`,
+    personnel: createdPersonnel || { id: personnelId, employee_id: allocatedEmployeeId },
     user: {
       id: createdAuthUser.id,
       email: createdAuthUser.email,
@@ -565,9 +850,9 @@ async function handleProvisionUser(req, res, body) {
 async function handleDeletePersonnel(req, res, body) {
   const creds = resolveGuardedCredentialsOrRespond(res);
   if (!creds) return;
-  const { secretKey, supabaseUrl } = creds;
+  const { secretKey, authApiKey, supabaseUrl } = creds;
 
-  const authHeader = req.headers['authorization'] || '';
+  const authHeader = req.headers['authorization'] || req.headers['Authorization'] || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   if (!token || token.split('.').length !== 3) {
@@ -580,7 +865,7 @@ async function handleDeletePersonnel(req, res, body) {
   try {
     const userRes = await httpsRequest(
       `${supabaseUrl}/auth/v1/user`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${token}` } }
+      { method: 'GET', headers: { 'apikey': authApiKey, 'Authorization': `Bearer ${token}` } }
     );
     if (userRes.status === 200 && userRes.body && userRes.body.id) {
       callerUser = userRes.body;
@@ -597,56 +882,46 @@ async function handleDeletePersonnel(req, res, body) {
     return res.end(JSON.stringify({ error: 'Unauthorized: Token is expired or invalid.' }));
   }
 
-  let callerRole = null;
-  let callerTenantId = null;
+  // Authoritative Role & Tenant Resolution via authenticated caller JWT (M1 D6/D7 + DEC-H10C-01)
+  const requestedTenantId =
+    req.headers['x-tenant-id'] || req.headers['X-Tenant-Id'] || body.tenantId || body.tenant_id || null;
+  const callerAuth = await resolveAuthenticatedCallerMembership({
+    supabaseUrl,
+    authApiKey,
+    userToken: token,
+    callerUserId: callerUser.id,
+    requestedTenantId,
+    allowedRoles: ['SUPER_ADMIN', 'FINANCE_MANAGER']
+  });
 
-  try {
-    const memberRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${callerUser.id}&status=eq.active&select=role,tenant_id,status`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-
-    if (Array.isArray(memberRes.body) && memberRes.body.length > 0) {
-      const privilegedMember = memberRes.body.find(m => ['SUPER_ADMIN', 'FINANCE_MANAGER'].includes(String(m.role || '').toUpperCase()));
-      const activeMember = privilegedMember || memberRes.body[0];
-      callerRole = String(activeMember.role || '').toUpperCase();
-      callerTenantId = activeMember.tenant_id;
-    }
-  } catch (_) {}
-
-  if (!['SUPER_ADMIN', 'FINANCE_MANAGER'].includes(callerRole)) {
-    res.statusCode = 403;
+  if (!callerAuth.ok) {
+    res.statusCode = callerAuth.statusCode;
     res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: 'Forbidden: Caller does not possess required administrative authorization.' }));
+    return res.end(JSON.stringify({ error: callerAuth.error, code: callerAuth.code }));
   }
 
-  if (!callerTenantId || !isValidUuid(callerTenantId)) {
-    try {
-      const tenantRes = await httpsRequest(
-        `${supabaseUrl}/rest/v1/tenants?limit=1&select=id`,
-        { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-      );
-      if (Array.isArray(tenantRes.body) && tenantRes.body.length > 0) {
-        callerTenantId = tenantRes.body[0].id;
-      }
-    } catch (_) {}
-  }
-
-  const authoritativeTenantId = callerTenantId;
+  const callerRole = callerAuth.role;
+  const authoritativeTenantId = callerAuth.tenantId;
 
   const persId = body.personnelId || body.id;
-  if (!persId) {
+  if (!persId || typeof persId !== 'string' || !persId.trim()) {
     res.statusCode = 400;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({ error: 'Validation Error: personnelId is required.' }));
   }
+  const cleanPersId = persId.trim();
 
   let targetPersonnel = null;
   try {
     const pRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/personnel?id=eq.${encodeURIComponent(persId)}&tenant_id=eq.${authoritativeTenantId}&select=*`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
+      `${supabaseUrl}/rest/v1/personnel?id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}&select=*`,
+      { method: 'GET', headers: { 'apikey': authApiKey, 'Authorization': `Bearer ${token}` } }
     );
+    if (pRes.status !== 200) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({ error: 'Database error querying personnel record.' }));
+    }
     if (Array.isArray(pRes.body) && pRes.body.length > 0) {
       targetPersonnel = pRes.body[0];
     }
@@ -659,7 +934,7 @@ async function handleDeletePersonnel(req, res, body) {
   if (!targetPersonnel) {
     res.statusCode = 404;
     res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: `Personnel record "${persId}" not found in this organization.` }));
+    return res.end(JSON.stringify({ error: `Personnel record "${cleanPersId}" not found in this organization.` }));
   }
 
   const authUserId = targetPersonnel.user_id;
@@ -670,78 +945,85 @@ async function handleDeletePersonnel(req, res, body) {
     return res.end(JSON.stringify({ error: 'Security Violation: Administrators cannot delete their own account.' }));
   }
 
-  // Deep dependency validation
+  // DEC-H10C-07 & M1 D6/D7: Personnel deletion, tenant membership revocation, and
+  // global Supabase Auth identity deletion are strictly distinct operations.
+  // Never execute DELETE on public.tenant_memberships (revoked by M1 D6/D7), never
+  // silently convert deletion into suspension, and never delete global auth.users here.
+  if (authUserId) {
+    res.statusCode = 409;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: 'LINKED_PORTAL_ACCOUNT_REQUIRES_SEPARATE_OFFBOARDING: This personnel record is linked to a portal user identity. Revoke or suspend tenant access via /api/admin/users first; global Auth identities and tenant memberships are never deleted by personnel deletion.',
+      code: 'LINKED_PORTAL_ACCOUNT_REQUIRES_SEPARATE_OFFBOARDING',
+      userId: authUserId,
+      recommendedAction: 'Use People & Access (/api/admin/users) to suspend/revoke tenant access (with atomic last-Super-Admin protection), and use /api/admin/personnel for HR record management.'
+    }));
+  }
+
+  // Fail-closed 7-table dependency validation (aligned with app/api/admin/personnel/route.ts & M1 D1)
   const blockers = [];
-
-  try {
-    const payslipRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/payslips?personnel_id=eq.${encodeURIComponent(persId)}&tenant_id=eq.${authoritativeTenantId}&select=id,status,period_label,net_pay`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-    if (Array.isArray(payslipRes.body) && payslipRes.body.length > 0) {
-      blockers.push({
-        type: 'PAYSLIPS',
-        count: payslipRes.body.length,
-        message: `${payslipRes.body.length} financial payslip records exist for this employee.`
-      });
+  const authHeaders = { 'apikey': authApiKey, 'Authorization': `Bearer ${token}` };
+  const depChecks = [
+    {
+      type: 'PAYSLIPS',
+      url: `${supabaseUrl}/rest/v1/payslips?personnel_id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}&select=id`,
+      msg: n => `${n} financial payslip record(s) exist for this employee.`
+    },
+    {
+      type: 'FACILITATOR_SESSIONS',
+      url: `${supabaseUrl}/rest/v1/facilitator_sessions?facilitator_id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}&select=id`,
+      msg: n => `${n} teaching session delivery log(s) exist for this facilitator.`
+    },
+    {
+      type: 'FACILITATOR_REPORTS',
+      url: `${supabaseUrl}/rest/v1/facilitator_reports?facilitator_id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}&select=id`,
+      msg: n => `${n} training delivery report(s) exist for this facilitator.`
+    },
+    {
+      type: 'TRAINING_SESSIONS',
+      url: `${supabaseUrl}/rest/v1/training_sessions?facilitator_id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}&select=id`,
+      msg: n => `${n} classroom session(s) are assigned to this instructor.`
+    },
+    {
+      type: 'MEETINGS',
+      url: `${supabaseUrl}/rest/v1/meetings?facilitator_id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}&select=id`,
+      msg: n => `${n} meeting assignment(s) exist for this facilitator.`
+    },
+    {
+      type: 'COHORTS',
+      url: `${supabaseUrl}/rest/v1/cohorts?lead_facilitator_id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}&select=id`,
+      msg: n => `This facilitator is designated Lead Instructor on ${n} student cohort(s).`
+    },
+    {
+      type: 'AUDIT_LOG',
+      url: `${supabaseUrl}/rest/v1/finance_audit_log?entity_type=eq.personnel&entity_id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}&select=id`,
+      msg: n => `${n} personnel audit record(s) reference this personnel record.`
     }
-  } catch (_) {}
+  ];
 
-  try {
-    const sessRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/facilitator_sessions?facilitator_id=eq.${encodeURIComponent(persId)}&tenant_id=eq.${authoritativeTenantId}&select=id,status,programme_name`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-    if (Array.isArray(sessRes.body) && sessRes.body.length > 0) {
-      blockers.push({
-        type: 'FACILITATOR_SESSIONS',
-        count: sessRes.body.length,
-        message: `${sessRes.body.length} teaching session delivery logs exist for this facilitator.`
-      });
+  for (const dep of depChecks) {
+    try {
+      const depRes = await httpsRequest(dep.url, { method: 'GET', headers: authHeaders });
+      if (depRes.status !== 200 || !Array.isArray(depRes.body)) {
+        res.statusCode = 503;
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({
+          error: `DEPENDENCY_CHECK_UNAVAILABLE: Unable to verify ${dep.type} dependencies. Deletion aborted fail-closed.`,
+          code: 'DEPENDENCY_CHECK_UNAVAILABLE'
+        }));
+      }
+      if (depRes.body.length > 0) {
+        blockers.push({ type: dep.type, count: depRes.body.length, message: dep.msg(depRes.body.length) });
+      }
+    } catch (err) {
+      res.statusCode = 503;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: `DEPENDENCY_CHECK_UNAVAILABLE: Unable to verify ${dep.type} dependencies. Deletion aborted fail-closed.`,
+        code: 'DEPENDENCY_CHECK_UNAVAILABLE'
+      }));
     }
-  } catch (_) {}
-
-  try {
-    const repRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/facilitator_reports?facilitator_id=eq.${encodeURIComponent(persId)}&tenant_id=eq.${authoritativeTenantId}&select=id,status`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-    if (Array.isArray(repRes.body) && repRes.body.length > 0) {
-      blockers.push({
-        type: 'FACILITATOR_REPORTS',
-        count: repRes.body.length,
-        message: `${repRes.body.length} training delivery reports have been submitted by this facilitator.`
-      });
-    }
-  } catch (_) {}
-
-  try {
-    const trainSessRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/training_sessions?facilitator_id=eq.${encodeURIComponent(persId)}&tenant_id=eq.${authoritativeTenantId}&select=id,session_title`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-    if (Array.isArray(trainSessRes.body) && trainSessRes.body.length > 0) {
-      blockers.push({
-        type: 'TRAINING_SESSIONS',
-        count: trainSessRes.body.length,
-        message: `${trainSessRes.body.length} classroom sessions are assigned to this instructor.`
-      });
-    }
-  } catch (_) {}
-
-  try {
-    const cohortRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/cohorts?lead_facilitator_id=eq.${encodeURIComponent(persId)}&tenant_id=eq.${authoritativeTenantId}&select=id,name`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-    if (Array.isArray(cohortRes.body) && cohortRes.body.length > 0) {
-      blockers.push({
-        type: 'COHORTS',
-        count: cohortRes.body.length,
-        message: `This facilitator is designated Lead Instructor on ${cohortRes.body.length} student cohort(s).`
-      });
-    }
-  } catch (_) {}
+  }
 
   if (blockers.length > 0) {
     res.statusCode = 409;
@@ -754,80 +1036,75 @@ async function handleDeletePersonnel(req, res, body) {
     }));
   }
 
-  // Deletion execution
-  if (authUserId) {
-    try {
-      await httpsRequest(
-        `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${authUserId}&tenant_id=eq.${authoritativeTenantId}`,
-        { method: 'DELETE', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-      );
-    } catch (_) {}
-  }
-
+  // Delete ONLY public.personnel (tenant-scoped; never touches tenant_memberships or auth.users)
   try {
-    await httpsRequest(
-      `${supabaseUrl}/rest/v1/personnel?id=eq.${encodeURIComponent(persId)}&tenant_id=eq.${authoritativeTenantId}`,
-      { method: 'DELETE', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
+    const delRes = await httpsRequest(
+      `${supabaseUrl}/rest/v1/personnel?id=eq.${encodeURIComponent(cleanPersId)}&tenant_id=eq.${authoritativeTenantId}`,
+      { method: 'DELETE', headers: { ...authHeaders, 'Prefer': 'return=representation' } }
     );
+    if (delRes.status >= 400) {
+      const isFkViolation = delRes.status === 409 || String(delRes.body?.code || '') === '23503';
+      res.statusCode = isFkViolation ? 409 : 500;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: isFkViolation
+          ? 'Cannot permanently delete personnel because dependent records exist.'
+          : 'Failed to delete personnel record.',
+        code: isFkViolation ? 'DEPENDENCIES_EXIST' : 'PERSONNEL_DELETE_FAILED'
+      }));
+    }
+    if (Array.isArray(delRes.body) && delRes.body.length === 0) {
+      res.statusCode = 404;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'Personnel record was already deleted or no longer exists in this tenant.',
+        code: 'ALREADY_DELETED'
+      }));
+    }
   } catch (err) {
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({ error: `Failed to delete personnel record: ${err.message}` }));
   }
 
-  let authDeleted = false;
-  if (authUserId) {
-    try {
-      const delAuthRes = await httpsRequest(
-        `${supabaseUrl}/auth/v1/admin/users/${authUserId}`,
-        { method: 'DELETE', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-      );
-      authDeleted = delAuthRes.status === 200 || delAuthRes.status === 204;
-    } catch (_) {}
-  }
-
-  // Verification post-check
-  let persAbsent = true;
-  let authAbsent = true;
-
-  try {
-    const verifyPers = await httpsRequest(
-      `${supabaseUrl}/rest/v1/personnel?id=eq.${encodeURIComponent(persId)}&select=id`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-    persAbsent = Array.isArray(verifyPers.body) && verifyPers.body.length === 0;
-  } catch (_) {}
-
-  if (authUserId) {
-    try {
-      const verifyAuth = await httpsRequest(
-        `${supabaseUrl}/auth/v1/admin/users/${authUserId}`,
-        { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-      );
-      authAbsent = verifyAuth.status === 404;
-    } catch (_) {}
-  }
-
-  // Audit logging
+  // Fail-closed audit logging (M1 D1: authenticated INSERT with Prefer: return=minimal)
   try {
     const auditId = `aud_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    await httpsRequest(
+    const auditRes = await httpsRequest(
       `${supabaseUrl}/rest/v1/finance_audit_log`,
-      { method: 'POST', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}`, 'Content-Type': 'application/json' } },
+      {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json', 'Prefer': 'return=minimal' }
+      },
       {
         id: auditId,
         tenant_id: authoritativeTenantId,
         actor_id: callerUser.id,
-        actor_role: callerRole || 'SUPER_ADMIN',
+        actor_role: callerRole,
         action: 'DELETE_PERSONNEL',
         entity_type: 'personnel',
-        entity_id: persId,
+        entity_id: cleanPersId,
         entity_name: targetPersonnel.full_name,
         source: 'supabase_app',
-        reason: `Deleted personnel ${targetPersonnel.full_name} (${targetPersonnel.employee_id || 'ID'}), Auth account: ${authUserId || 'None'}. Post-check: personnel_absent=${persAbsent}, auth_absent=${authAbsent}.`
+        reason: `Deleted unlinked personnel ${targetPersonnel.full_name} (${targetPersonnel.employee_id || 'ID'}) after 7-table zero-dependency verification.`
       }
     );
-  } catch (_) {}
+    if (auditRes.status >= 400) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'Personnel deleted, but authoritative security audit logging failed.',
+        code: 'AUDIT_LOG_FAILED_AFTER_DELETE'
+      }));
+    }
+  } catch (err) {
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: `Authoritative security audit logging failed: ${err.message}`,
+      code: 'AUDIT_LOG_FAILED_AFTER_DELETE'
+    }));
+  }
 
   res.statusCode = 200;
   res.setHeader('Content-Type', 'application/json');
@@ -835,13 +1112,13 @@ async function handleDeletePersonnel(req, res, body) {
     success: true,
     message: `Personnel ${targetPersonnel.full_name} (${targetPersonnel.employee_id}) successfully deleted.`,
     deleted: {
-      id: persId,
+      id: cleanPersId,
       name: targetPersonnel.full_name,
       employee_id: targetPersonnel.employee_id,
       employee_type: targetPersonnel.employee_type,
-      user_id: authUserId,
-      auth_deleted: authDeleted,
-      verified_clean: persAbsent && authAbsent
+      user_id: null,
+      auth_deleted: false,
+      verified_clean: true
     }
   }));
 }
@@ -854,7 +1131,7 @@ async function handleDeletePersonnel(req, res, body) {
 async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, apikey');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, apikey, X-Tenant-Id, X-Clasptek-Webhook-Secret, X-Clasptek-Signature, X-Clasptek-Timestamp');
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
@@ -904,6 +1181,8 @@ async function handler(req, res) {
 }
 
 handler.resolveCredentials = resolveCredentials;
+handler.setTestHttpsInterceptor = setTestHttpsInterceptor;
+handler.timingSafeStringEqual = timingSafeStringEqual;
 module.exports = handler;
 
 function verifyHmacSig(signature, secret, headers, body) {
@@ -925,30 +1204,32 @@ function verifyHmacSig(signature, secret, headers, body) {
 async function handleGoogleFormsIntake(req, res, body) {
   const creds = resolveGuardedCredentialsOrRespond(res);
   if (!creds) return;
-  const { secretKey, supabaseUrl } = creds;
+  const { secretKey, authApiKey, supabaseUrl } = creds;
 
-  // 1. Dual Authentication Gate (Automated Server-to-Server Webhook vs Authenticated Staff)
-  const webhookSecret = process.env.CLASPTEK_INTAKE_WEBHOOK_SECRET || process.env.CLASPTEK_WEBHOOK_SECRET || '';
-  const incomingSecret = req.headers['x-clasptek-webhook-secret'] || req.headers['x-webhook-secret'] || '';
-  const incomingSig = req.headers['x-clasptek-signature'] || '';
-  const authHeader = req.headers['authorization'] || '';
+  // 1. Dual Authentication Gate (Timing-Safe Webhook vs Authenticated Staff JWT)
+  const webhookSecret = (process.env.CLASPTEK_INTAKE_WEBHOOK_SECRET || process.env.CLASPTEK_WEBHOOK_SECRET || '').trim();
+  const incomingSecret = String(req.headers['x-clasptek-webhook-secret'] || req.headers['x-webhook-secret'] || '').trim();
+  const incomingSig = String(req.headers['x-clasptek-signature'] || '').trim();
+  const authHeader = req.headers['authorization'] || req.headers['Authorization'] || '';
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   let authType = null;
   let callerUser = null;
-  let callerRole = null;
   let authoritativeTenantId = null;
 
-  // Check Webhook Secret (Server-to-Server from Apps Script)
-  if (webhookSecret && (incomingSecret === webhookSecret || (incomingSig && verifyHmacSig(incomingSig, webhookSecret, req.headers, body)))) {
+  // Timing-safe webhook authentication (H10C DEC-H10C-03)
+  if (
+    webhookSecret &&
+    (timingSafeStringEqual(incomingSecret, webhookSecret) ||
+      (incomingSig && verifyHmacSig(incomingSig, webhookSecret, req.headers, body)))
+  ) {
     authType = 'WEBHOOK';
-    callerRole = 'SYSTEM_WEBHOOK';
   } else if (bearerToken && bearerToken.split('.').length === 3) {
-    // Check Authenticated Staff JWT
+    // Check Authenticated Staff JWT strictly under caller's authenticated context (M1 D6/D7 + DEC-H10C-01)
     try {
       const userRes = await httpsRequest(
         `${supabaseUrl}/auth/v1/user`,
-        { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${bearerToken}` } }
+        { method: 'GET', headers: { 'apikey': authApiKey, 'Authorization': `Bearer ${bearerToken}` } }
       );
       if (userRes.status === 200 && userRes.body && userRes.body.id) {
         callerUser = userRes.body;
@@ -956,26 +1237,24 @@ async function handleGoogleFormsIntake(req, res, body) {
     } catch (_) {}
 
     if (callerUser) {
-      try {
-        const memberRes = await httpsRequest(
-          `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${callerUser.id}&status=eq.active&select=role,tenant_id,status`,
-          { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-        );
-        if (Array.isArray(memberRes.body) && memberRes.body.length > 0) {
-          const m = memberRes.body[0];
-          callerRole = (m.role || '').toLowerCase();
-          authoritativeTenantId = m.tenant_id;
-        }
-      } catch (_) {}
-
-      const isStaffOrAdmin = ['super admin', 'admin', 'staff', 'finance manager'].includes(callerRole);
-      if (isStaffOrAdmin) {
-        authType = 'STAFF_JWT';
+      const requestedTenantId =
+        req.headers['x-tenant-id'] || req.headers['X-Tenant-Id'] || body.tenantId || body.tenant_id || null;
+      const callerAuth = await resolveAuthenticatedCallerMembership({
+        supabaseUrl,
+        authApiKey,
+        userToken: bearerToken,
+        callerUserId: callerUser.id,
+        requestedTenantId,
+        allowedRoles: ['SUPER_ADMIN', 'FINANCE_MANAGER', 'STAFF']
+      });
+      if (!callerAuth.ok) {
+        res.statusCode = callerAuth.statusCode;
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({ error: callerAuth.code, message: callerAuth.error }));
       }
+      authType = 'STAFF_JWT';
+      authoritativeTenantId = callerAuth.tenantId;
     }
-  } else if (!webhookSecret && process.env.CLASPTEK_TEST_MODE === 'true') {
-    authType = 'TEST_MODE';
-    callerRole = 'TEST_ADMIN';
   }
 
   if (!authType) {
@@ -987,26 +1266,35 @@ async function handleGoogleFormsIntake(req, res, body) {
     }));
   }
 
-  // 2. Server-Side Tenant Resolution (Fail-Closed, Zero Trust for client tenant_id)
+  // 2. Fail-Closed Server-Side Tenant Resolution (DEC-H10C-03 & M1 D3)
+  //    Never query public.tenants via service_role, never fall back to a hardcoded UUID,
+  //    and never assume clasptek_main without explicit operator configuration.
   let resolvedTenantId = authoritativeTenantId;
-  if (!resolvedTenantId || !isValidUuid(resolvedTenantId)) {
-    try {
-      const tRes = await httpsRequest(
-        `${supabaseUrl}/rest/v1/tenants?select=id&limit=1`,
-        { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-      );
-      if (Array.isArray(tRes.body) && tRes.body.length > 0) {
-        resolvedTenantId = tRes.body[0].id;
-      }
-    } catch (_) {}
+  if (authType === 'WEBHOOK') {
+    const configuredIntakeTenantId = (process.env.CLASPTEK_INTAKE_TENANT_ID || '').trim();
+    if (!configuredIntakeTenantId || !isValidUuid(configuredIntakeTenantId)) {
+      res.statusCode = 503;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'INTAKE_TENANT_NOT_CONFIGURED',
+        message: 'Intake webhook rejected fail-closed: CLASPTEK_INTAKE_TENANT_ID must be explicitly configured with an operator-approved tenant UUID.'
+      }));
+    }
+    resolvedTenantId = configuredIntakeTenantId;
   }
+
   if (!resolvedTenantId || !isValidUuid(resolvedTenantId)) {
-    resolvedTenantId = 'd3b07384-d113-494a-a1b6-7b003a27011d'; // default tenant
+    res.statusCode = 403;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: 'TENANT_RESOLUTION_FAILED',
+      message: 'Authoritative tenant could not be resolved.'
+    }));
   }
 
   // Reject client-supplied cross-tenant tampering
   const clientTenant = body.tenant_id || body.tenantId;
-  if (clientTenant && isValidUuid(clientTenant) && clientTenant !== resolvedTenantId) {
+  if (clientTenant && String(clientTenant).trim() !== resolvedTenantId) {
     res.statusCode = 403;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({
@@ -1027,9 +1315,6 @@ async function handleGoogleFormsIntake(req, res, body) {
 
   for (const raw of rawSubmissions) {
     // 4. Resolve source_submission_id
-    // Preferred: Google Forms response ID.
-    // Fallback: CLP-GF-<UUID>.
-    // Never use timestamp + email + phone!
     let submissionId = String(
       raw.responseId || raw.response_id || raw.formSubmissionId || raw.source_submission_id || raw.sourceSubmissionId || ''
     ).trim();
@@ -1037,15 +1322,11 @@ async function handleGoogleFormsIntake(req, res, body) {
     if (!submissionId) {
       const genUuid = (typeof crypto.randomUUID === 'function')
         ? crypto.randomUUID()
-        : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
-            const r = Math.random() * 16 | 0;
-            const v = c === 'x' ? r : (r & 0x3 | 0x8);
-            return v.toString(16);
-          });
+        : crypto.randomBytes(16).toString('hex');
       submissionId = `CLP-GF-${genUuid}`;
     }
 
-    // 5. Atomic Idempotency Check & Insert
+    // 5. Idempotency Pre-Check
     let existingApp = null;
     try {
       const checkRes = await httpsRequest(
@@ -1070,15 +1351,24 @@ async function handleGoogleFormsIntake(req, res, body) {
       continue;
     }
 
-    // Call submit_applicant_intake RPC (canonical normalization & persistence service)
-    const firstName = String(raw.first_name || raw.firstName || '').trim() || (String(raw.name || raw.fullName || '').trim().split(' ')[0] || 'Candidate');
-    const lastName = String(raw.last_name || raw.lastName || '').trim() || (String(raw.name || raw.fullName || '').trim().split(' ').slice(1).join(' ') || 'Applicant');
+    // Exact 29-argument payload matching archived public.submit_applicant_intake signature
+    // (removes non-existent p_tenant_id & p_client_identifier; preserves p_honeypot).
+    const firstName = String(raw.first_name || raw.firstName || '').trim() || (String(raw.name || raw.fullName || '').trim().split(' ')[0] || '');
+    const lastName = String(raw.last_name || raw.lastName || '').trim() || (String(raw.name || raw.fullName || '').trim().split(' ').slice(1).join(' ') || '');
+    if (!firstName || !lastName) {
+      results.push({
+        success: false,
+        sourceSubmissionId: submissionId,
+        error: 'INVALID_APPLICATION: Applicant first name and last name are required.'
+      });
+      continue;
+    }
+
     const email = String(raw.email || raw.email_address || raw.emailAddress || '').trim().toLowerCase() || null;
     const phone = String(raw.phone || raw.phone_number || raw.phoneNumber || '').trim() || null;
     const programmeId = String(raw.programme_id || raw.programmeId || raw.course || raw.programme || '').trim() || null;
 
     const rpcParams = {
-      p_tenant_id: resolvedTenantId,
       p_source: 'GOOGLE_FORM',
       p_source_submission_id: submissionId,
       p_first_name: firstName,
@@ -1106,20 +1396,20 @@ async function handleGoogleFormsIntake(req, res, body) {
       p_referral_source: raw.referral_source || raw.referralSource || 'Google Form',
       p_notes: raw.notes || null,
       p_agreed_tuition_fee: Number(raw.agreed_tuition_fee || raw.agreedTuitionFee || 0),
-      p_consent_acknowledged: true,
-      p_client_identifier: `gform_${submissionId}`
+      p_consent_acknowledged: raw.consent_acknowledged !== undefined ? Boolean(raw.consent_acknowledged) : true,
+      p_honeypot: raw.website_url_hp || raw.honeypot || null
     };
+
+    const rpcAuthHeaders = authType === 'STAFF_JWT'
+      ? { 'apikey': authApiKey, 'Authorization': `Bearer ${bearerToken}`, 'Content-Type': 'application/json' }
+      : { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}`, 'Content-Type': 'application/json' };
 
     try {
       const rpcRes = await httpsRequest(
         `${supabaseUrl}/rest/v1/rpc/submit_applicant_intake`,
         {
           method: 'POST',
-          headers: {
-            'apikey': secretKey,
-            'Authorization': `Bearer ${secretKey}`,
-            'Content-Type': 'application/json'
-          }
+          headers: rpcAuthHeaders
         },
         rpcParams
       );
@@ -1136,97 +1426,35 @@ async function handleGoogleFormsIntake(req, res, body) {
           identityConfidence: d.identity_confidence,
           matchedStudentId: d.matched_student_id
         });
-      } else {
-        // Handle atomic unique collision fallback (PostgreSQL code 23505)
-        if (rpcRes.status === 409 || (rpcRes.body && String(rpcRes.body.message || '').includes('uq_intake_apps_idempotency'))) {
-          const dupRes = await httpsRequest(
-            `${supabaseUrl}/rest/v1/crm_intake_applications?tenant_id=eq.${resolvedTenantId}&source=eq.GOOGLE_FORM&source_submission_id=eq.${encodeURIComponent(submissionId)}&select=id,application_number,status`,
-            { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-          );
-          if (Array.isArray(dupRes.body) && dupRes.body.length > 0) {
-            results.push({
-              success: true,
-              isDuplicate: true,
-              sourceSubmissionId: submissionId,
-              applicationId: dupRes.body[0].id,
-              applicationNumber: dupRes.body[0].application_number,
-              status: dupRes.body[0].status,
-              message: 'Application already received (idempotent collision replay)'
-            });
-            continue;
-          }
-        }
-
-        // Direct REST insertion fallback
-        const yr = new Date().getFullYear();
-        const randRef = `APP-${yr}-${String(Math.floor(Math.random() * 900000) + 100000)}`;
-        
-        const insertPayload = {
-          tenant_id: resolvedTenantId,
-          application_number: randRef,
-          source: 'GOOGLE_FORM',
-          source_submission_id: submissionId,
-          status: 'NEW',
-          first_name: firstName,
-          last_name: lastName,
-          email: email,
-          phone: phone,
-          programme_id: programmeId,
-          delivery_mode: rpcParams.p_delivery_mode,
-          sponsor_type: rpcParams.p_sponsor_type,
-          referral_source: 'Google Form',
-          notes: rpcParams.p_notes,
-          applicant_data: raw
-        };
-
-        const insertRes = await httpsRequest(
-          `${supabaseUrl}/rest/v1/crm_intake_applications`,
-          {
-            method: 'POST',
-            headers: {
-              'apikey': secretKey,
-              'Authorization': `Bearer ${secretKey}`,
-              'Content-Type': 'application/json',
-              'Prefer': 'return=representation'
-            }
-          },
-          insertPayload
+      } else if (rpcRes.status === 409 || (rpcRes.body && String(rpcRes.body.message || '').includes('uq_intake_apps_idempotency'))) {
+        const dupRes = await httpsRequest(
+          `${supabaseUrl}/rest/v1/crm_intake_applications?tenant_id=eq.${resolvedTenantId}&source=eq.GOOGLE_FORM&source_submission_id=eq.${encodeURIComponent(submissionId)}&select=id,application_number,status`,
+          { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
         );
-
-        if (insertRes.status === 201 && Array.isArray(insertRes.body) && insertRes.body.length > 0) {
-          const inserted = insertRes.body[0];
+        if (Array.isArray(dupRes.body) && dupRes.body.length > 0) {
           results.push({
             success: true,
-            isDuplicate: false,
+            isDuplicate: true,
             sourceSubmissionId: submissionId,
-            applicationId: inserted.id,
-            applicationNumber: inserted.application_number,
-            status: inserted.status
+            applicationId: dupRes.body[0].id,
+            applicationNumber: dupRes.body[0].application_number,
+            status: dupRes.body[0].status,
+            message: 'Application already received (idempotent collision replay)'
           });
         } else {
-          // Check if failure was a duplicate unique collision
-          const dupRes = await httpsRequest(
-            `${supabaseUrl}/rest/v1/crm_intake_applications?tenant_id=eq.${resolvedTenantId}&source=eq.GOOGLE_FORM&source_submission_id=eq.${encodeURIComponent(submissionId)}&select=id,application_number,status`,
-            { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-          );
-          if (Array.isArray(dupRes.body) && dupRes.body.length > 0) {
-            results.push({
-              success: true,
-              isDuplicate: true,
-              sourceSubmissionId: submissionId,
-              applicationId: dupRes.body[0].id,
-              applicationNumber: dupRes.body[0].application_number,
-              status: dupRes.body[0].status,
-              message: 'Application already received (idempotent replay)'
-            });
-          } else {
-            results.push({
-              success: false,
-              sourceSubmissionId: submissionId,
-              error: (insertRes.body && (insertRes.body.message || insertRes.body.error || insertRes.body.details)) || (rpcRes.body && rpcRes.body.message) || 'Failed to persist application'
-            });
-          }
+          results.push({
+            success: false,
+            sourceSubmissionId: submissionId,
+            error: (rpcRes.body && (rpcRes.body.message || rpcRes.body.error)) || 'Duplicate conflict could not be reconciled'
+          });
         }
+      } else {
+        // FAIL CLOSED (DEC-H10C-03): ZERO direct REST insertion fallback to crm_intake_applications!
+        results.push({
+          success: false,
+          sourceSubmissionId: submissionId,
+          error: (rpcRes.body && (rpcRes.body.message || rpcRes.body.error || rpcRes.body.details)) || `Intake RPC rejected submission (HTTP ${rpcRes.status})`
+        });
       }
     } catch (err) {
       results.push({
@@ -1239,7 +1467,7 @@ async function handleGoogleFormsIntake(req, res, body) {
 
   const isBatch = Array.isArray(body.submissions);
   const anySuccess = results.some(r => r.success);
-  const allDuplicates = results.every(r => r.isDuplicate);
+  const allDuplicates = anySuccess && results.every(r => r.isDuplicate);
 
   res.statusCode = anySuccess ? (allDuplicates ? 200 : 201) : 400;
   res.setHeader('Content-Type', 'application/json');

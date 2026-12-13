@@ -3,7 +3,7 @@
  * Authoritative Batch Deletion Endpoint for Students & Client Directory
  * Enforces:
  * - Session validation & Tenant isolation
- * - Strict RBAC: Super Admin and Staff only
+ * - Strict RBAC: Super Admin only (STUDENTS_ALLOWED_ROLES)
  * - Individual dependency analysis for EVERY selected record
  * - Refusal to delete records with active financial or training dependencies
  * - Atomic cleanup of eligible records
@@ -12,6 +12,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { STUDENTS_ALLOWED_ROLES } from '@/types/auth';
 import { createServerClient } from '@/lib/supabase/server';
 import { deleteStudentSafe } from '@/lib/students/mutations';
 
@@ -24,8 +25,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const authorizedRoles = ['Super Admin'];
-    if (!authorizedRoles.includes(session.role)) {
+    if (!STUDENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         {
           error: `Forbidden: Role '${session.role}' is not authorized to delete Student records. Only Super Admin can execute bulk student deletion.`,

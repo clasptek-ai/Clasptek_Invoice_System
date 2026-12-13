@@ -4,7 +4,7 @@
  *
  * Implements:
  * - Session verification & strict multi-tenant isolation
- * - RBAC: Super Admin and Staff (Operations / Admissions)
+ * - RBAC: Super Admin only (STUDENTS_ALLOWED_ROLES)
  * - Required fields validation (First Name, Last Name, Email, Phone)
  * - Derived Student Name (First Name + Middle Name + Last Name)
  * - System-generated Student ID (STU-YYYY-XXXX via generateNextStudentNumber)
@@ -22,6 +22,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { STUDENTS_ALLOWED_ROLES } from '@/types/auth';
 import { createServerClient } from '@/lib/supabase/server';
 import { generateNextStudentNumber } from '@/lib/students/mutations';
 import { normalizeEmail, normalizePhone } from '@/lib/students/deduplication';
@@ -36,9 +37,8 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Strict RBAC: Staff, Facilitators, and Students must NOT access the organization-wide student directory
-    const allowedRoles = ['Super Admin', 'Finance Manager'];
-    if (!allowedRoles.includes(session.role)) {
+    // Phase 2B.6.24 (DEC-2): Strictly Super Admin only — Finance roles, Staff, Facilitators, and Students denied
+    if (!STUDENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         {
           error: `Forbidden: Role '${session.role}' is not authorized to access the student directory.`,
@@ -91,8 +91,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized: Authentication required' }, { status: 401 });
     }
 
-    const authorizedRoles = ['Super Admin'];
-    if (!authorizedRoles.includes(session.role)) {
+    if (!STUDENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         {
           error: `Forbidden: Role '${session.role}' is not authorized to register students. Only Super Admin can execute student registration.`,

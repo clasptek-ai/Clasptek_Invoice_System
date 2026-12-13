@@ -14,6 +14,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { STUDENTS_ALLOWED_ROLES } from '@/types/auth';
 import { createServerClient } from '@/lib/supabase/server';
 import {
   updateStudentProfile,
@@ -33,8 +34,8 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const allowedRoles = ['Super Admin', 'Finance Manager'];
-    if (!allowedRoles.includes(session.role)) {
+    // Phase 2B.6.24 (DEC-2): Strictly Super Admin only
+    if (!STUDENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         { error: `Forbidden: Role '${session.role}' is not authorized to inspect Student details.` },
         { status: 403 }
@@ -72,8 +73,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const authorizedRoles = ['Super Admin'];
-    if (!authorizedRoles.includes(session.role)) {
+    if (!STUDENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         {
           error: `Forbidden: Role '${session.role}' is not authorized to delete Student records. Only Super Admin can delete student records.`,
@@ -152,8 +152,7 @@ export async function PATCH(
     // 2. Strict Role Verification
     // Authorized: Super Admin
     // Strictly Denied: Finance Manager, Finance Staff, Finance Viewer, Staff, Facilitator, Student
-    const authorizedRoles = ['Super Admin'];
-    if (!authorizedRoles.includes(session.role)) {
+    if (!STUDENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         {
           error: `Forbidden: Role '${session.role}' is not authorized to edit Student profiles. Only Super Admin can modify personal data.`,

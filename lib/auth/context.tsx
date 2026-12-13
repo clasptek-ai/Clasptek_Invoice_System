@@ -17,7 +17,70 @@ import React, {
 } from 'react';
 
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
-import { type AuthContextValue, type AuthState, type TenantContext, type UserProfile, type UserRole, normalizeRole } from '@/types/auth';
+import { type AuthContextValue, type AuthState, type TenantContext, type UserProfile, type UserRole, resolveCanonicalRole } from '@/types/auth';
+
+interface ClientMembershipRow {
+  role?: string | null;
+  tenant_id?: string | null;
+  status?: string | null;
+}
+
+/**
+ * Authoritative client-side membership resolver (H10C / DEC-H10C-01).
+ * Never trusts user_metadata.role, never uses .maybeSingle() on multi-tenant
+ * memberships, and fails closed on missing, inactive, unknown-role, or ambiguous
+ * multi-tenant memberships without explicit tenant selection.
+ */
+export function resolveClientMembershipFailClosed(
+  memberships: ClientMembershipRow[] | null | undefined,
+  selectedTenantId?: string | null
+): { role: UserRole; tenantId: string } | null {
+  if (!Array.isArray(memberships) || memberships.length === 0) {
+    return null;
+  }
+
+  const activeRows = memberships.filter(
+    (m) =>
+      m &&
+      String(m.status || '').trim().toLowerCase() === 'active' &&
+      typeof m.tenant_id === 'string' &&
+      m.tenant_id.trim().length > 0 &&
+      typeof m.role === 'string' &&
+      m.role.trim().length > 0
+  );
+
+  if (activeRows.length === 0) {
+    return null;
+  }
+
+  const requested =
+    typeof selectedTenantId === 'string' && selectedTenantId.trim().length > 0
+      ? selectedTenantId.trim()
+      : null;
+
+  let chosen: ClientMembershipRow | undefined;
+  if (requested) {
+    chosen = activeRows.find((m) => m.tenant_id!.trim() === requested);
+  } else if (activeRows.length === 1) {
+    chosen = activeRows[0];
+  } else {
+    return null;
+  }
+
+  if (!chosen || !chosen.role || !chosen.tenant_id) {
+    return null;
+  }
+
+  const canonicalRole = resolveCanonicalRole(chosen.role);
+  if (!canonicalRole) {
+    return null;
+  }
+
+  return {
+    role: canonicalRole,
+    tenantId: chosen.tenant_id.trim(),
+  };
+}
 
 // ─── Context ──────────────────────────────────────────────────────────────────
 
@@ -62,36 +125,36 @@ export function AuthProvider({ children }: AuthProviderProps) {
           return;
         }
 
-        let authoritativeRole = normalizeRole(user.user_metadata?.role as string);
-        let authoritativeTenantId = (user.user_metadata?.tenant_id as string) ?? null;
-        const authoritativeTenantName = (user.user_metadata?.tenant_name as string) ?? 'Clasptek Main';
+        const requestedTenantId =
+          typeof user.user_metadata?.tenant_id === 'string' && user.user_metadata.tenant_id.trim().length > 0
+            ? user.user_metadata.tenant_id.trim()
+            : null;
+        const authoritativeTenantName = (user.user_metadata?.tenant_name as string) ?? 'Clasptek Organization';
 
-        // Authoritative role & tenant lookup from PostgreSQL tenant_memberships
-        try {
-          const { data: membership } = await supabase!
-            .from('tenant_memberships')
-            .select('role, tenant_id, status')
-            .eq('user_id', user.id)
-            .eq('status', 'active')
-            .maybeSingle();
+        // Authoritative role & tenant lookup from PostgreSQL tenant_memberships (multi-tenant safe, fail closed)
+        const { data: memberships, error: memError } = await supabase!
+          .from('tenant_memberships')
+          .select('role, tenant_id, status')
+          .eq('user_id', user.id)
+          .eq('status', 'active');
 
-          if (membership?.role) {
-            authoritativeRole = normalizeRole(membership.role);
-            if (membership.tenant_id) {
-              authoritativeTenantId = membership.tenant_id;
-            }
-          } else {
-            // Missing active membership: prevent unverified Super Admin escalation
-            if (authoritativeRole === 'Super Admin') {
-              authoritativeRole = 'Staff';
-            }
-          }
-        } catch {
-          // If query fails, ensure unverified sessions never default to Super Admin
-          if (authoritativeRole === 'Super Admin') {
-            authoritativeRole = 'Staff';
-          }
+        const resolvedMembership = memError
+          ? null
+          : resolveClientMembershipFailClosed(memberships, requestedTenantId);
+
+        if (!resolvedMembership) {
+          setState({
+            session: null,
+            isLoading: false,
+            error: memError
+              ? 'Unable to verify organization membership.'
+              : 'No unambiguous active organization membership found for this account.',
+          });
+          return;
         }
+
+        const authoritativeRole = resolvedMembership.role;
+        const authoritativeTenantId = resolvedMembership.tenantId;
 
         // Build profile from authoritative membership & user metadata
         const profile: UserProfile = {
@@ -141,36 +204,36 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }
 
       const u = session.user;
-      let authoritativeRole = normalizeRole(u.user_metadata?.role as string);
-      let authoritativeTenantId = (u.user_metadata?.tenant_id as string) ?? null;
-      const authoritativeTenantName = (u.user_metadata?.tenant_name as string) ?? 'Clasptek Main';
+      const requestedTenantId =
+        typeof u.user_metadata?.tenant_id === 'string' && u.user_metadata.tenant_id.trim().length > 0
+          ? u.user_metadata.tenant_id.trim()
+          : null;
+      const authoritativeTenantName = (u.user_metadata?.tenant_name as string) ?? 'Clasptek Organization';
 
-      // Authoritative role & tenant lookup from PostgreSQL tenant_memberships
-      try {
-        const { data: membership } = await supabase!
-          .from('tenant_memberships')
-          .select('role, tenant_id, status')
-          .eq('user_id', u.id)
-          .eq('status', 'active')
-          .maybeSingle();
+      // Authoritative role & tenant lookup from PostgreSQL tenant_memberships (multi-tenant safe, fail closed)
+      const { data: memberships, error: memError } = await supabase!
+        .from('tenant_memberships')
+        .select('role, tenant_id, status')
+        .eq('user_id', u.id)
+        .eq('status', 'active');
 
-        if (membership?.role) {
-          authoritativeRole = normalizeRole(membership.role);
-          if (membership.tenant_id) {
-            authoritativeTenantId = membership.tenant_id;
-          }
-        } else {
-          // Missing active membership: prevent unverified Super Admin escalation
-          if (authoritativeRole === 'Super Admin') {
-            authoritativeRole = 'Staff';
-          }
-        }
-      } catch {
-        // If query fails, ensure unverified sessions never default to Super Admin
-        if (authoritativeRole === 'Super Admin') {
-          authoritativeRole = 'Staff';
-        }
+      const resolvedMembership = memError
+        ? null
+        : resolveClientMembershipFailClosed(memberships, requestedTenantId);
+
+      if (!resolvedMembership) {
+        setState({
+          session: null,
+          isLoading: false,
+          error: memError
+            ? 'Unable to verify organization membership.'
+            : 'No unambiguous active organization membership found for this account.',
+        });
+        return;
       }
+
+      const authoritativeRole = resolvedMembership.role;
+      const authoritativeTenantId = resolvedMembership.tenantId;
 
       const profile: UserProfile = {
         id: u.id,

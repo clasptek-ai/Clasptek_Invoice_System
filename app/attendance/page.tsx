@@ -5,6 +5,7 @@
 
 import { redirect } from 'next/navigation';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { ATTENDANCE_ALLOWED_ROLES } from '@/types/auth';
 import {
   getTrainingCohorts,
   getTrainingSessions,
@@ -31,8 +32,8 @@ export default async function AttendancePage({ searchParams }: PageProps) {
     redirect('/login?next=/attendance');
   }
 
-  const allowedRoles = ['Super Admin', 'Finance Manager', 'Facilitator'];
-  if (!allowedRoles.includes(session.role)) {
+  // Phase 2B.6.24 (Decision A.2): Attendance is SUPER_ADMIN and assigned FACILITATOR only. Finance Manager denied.
+  if (!ATTENDANCE_ALLOWED_ROLES.includes(session.role)) {
     redirect('/dashboard');
   }
 

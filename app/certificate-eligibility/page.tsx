@@ -9,6 +9,7 @@
 import React from 'react';
 import { redirect } from 'next/navigation';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { CERTIFICATES_ALLOWED_ROLES } from '@/types/auth';
 import { getCertificateEligibilityList } from '@/lib/certificates/eligibility-queries';
 import { getTrainingCohorts } from '@/lib/training/queries';
 import { CertificateEligibilityClient } from './CertificateEligibilityClient';
@@ -28,8 +29,8 @@ export default async function CertificateEligibilityPage() {
     redirect('/login?next=/certificate-eligibility');
   }
 
-  const allowedRoles = ['Super Admin', 'Finance Manager'];
-  if (!allowedRoles.includes(session.role)) {
+  // Phase 2B.6.24 (DEC-2): Internal Certificate Eligibility administration is strictly Super Admin only.
+  if (!CERTIFICATES_ALLOWED_ROLES.includes(session.role)) {
     redirect('/dashboard');
   }
 

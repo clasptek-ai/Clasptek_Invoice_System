@@ -218,15 +218,19 @@ export function CohortsPageClient({
       const data = await res.json();
       if (data.ok && data.reports) {
         const reports = data.reports;
-        let totalEnrolments = 0;
+        const totalsByLabel = new Map<string, number>();
         reports.forEach((r: { dependencies?: { count?: number; label?: string }[] }) => {
           r.dependencies?.forEach((d) => {
-            if (d.label === 'Enrolled Students') totalEnrolments += d.count || 0;
+            if (d.label) {
+              totalsByLabel.set(d.label, (totalsByLabel.get(d.label) || 0) + (d.count || 0));
+            }
           });
         });
 
         const depItems: RecordDependencyItem[] = [];
-        if (totalEnrolments > 0) depItems.push({ label: 'Enrolled Students', count: totalEnrolments });
+        totalsByLabel.forEach((count, label) => {
+          if (count > 0) depItems.push({ label, count });
+        });
 
         setLifecycleModal((prev) => ({
           ...prev,

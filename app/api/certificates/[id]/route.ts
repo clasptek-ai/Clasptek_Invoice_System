@@ -5,6 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth/server';
+import { CERTIFICATES_ALLOWED_ROLES } from '@/types/auth';
 import {
   getCertificateById,
   revokeCertificate,
@@ -20,7 +21,7 @@ export async function GET(
 ) {
   const { id } = await params;
   const auth = await requireAuth(request, {
-    allowedRoles: ['Super Admin', 'Finance Manager', 'Finance Staff', 'Staff', 'Facilitator'],
+    allowedRoles: CERTIFICATES_ALLOWED_ROLES,
   });
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -76,7 +77,7 @@ export async function PATCH(
 ) {
   const { id } = await params;
   const auth = await requireAuth(request, {
-    allowedRoles: ['Super Admin', 'Finance Manager', 'Staff'],
+    allowedRoles: CERTIFICATES_ALLOWED_ROLES,
   });
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -152,7 +153,7 @@ export async function PUT(
 ) {
   const { id } = await params;
   const auth = await requireAuth(request, {
-    allowedRoles: ['Super Admin', 'Finance Manager', 'Staff'],
+    allowedRoles: CERTIFICATES_ALLOWED_ROLES,
   });
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -198,7 +199,7 @@ export async function POST(
 ) {
   const { id } = await params;
   const auth = await requireAuth(request, {
-    allowedRoles: ['Super Admin', 'Finance Manager', 'Staff'],
+    allowedRoles: CERTIFICATES_ALLOWED_ROLES,
   });
   if (auth.errorResponse) return auth.errorResponse;
 

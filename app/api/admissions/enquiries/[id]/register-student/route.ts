@@ -3,7 +3,7 @@
  * Authoritative Server Endpoint: Register Prospect/Enquiry as a Student
  * Enforces:
  * - Session & Tenant isolation
- * - Strict RBAC: Super Admin and Staff (Admissions / Operations)
+ * - Strict RBAC: Super Admin only (ENQUIRIES_REGISTER_STUDENT_ROLES)
  * - Deterministic deduplication
  * - Human decision workflow for ambiguous matches
  * - Explicit linking or safe creation without automatic enrolment
@@ -11,6 +11,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { ENQUIRIES_REGISTER_STUDENT_ROLES } from '@/types/auth';
 import { createServerClient } from '@/lib/supabase/server';
 import { registerStudentFromEnquiry } from '@/lib/students/mutations';
 import type { StudentAuditTrailEntry } from '@/types/students';
@@ -27,8 +28,7 @@ export async function POST(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const authorizedRoles = ['Super Admin'];
-    if (!authorizedRoles.includes(session.role)) {
+    if (!ENQUIRIES_REGISTER_STUDENT_ROLES.includes(session.role)) {
       return NextResponse.json(
         {
           error: `Forbidden: Role '${session.role}' is not authorized to register Students. Only Super Admin can execute registration.`,

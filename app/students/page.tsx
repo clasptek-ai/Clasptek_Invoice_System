@@ -6,6 +6,7 @@
 
 import { redirect } from 'next/navigation';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { STUDENTS_ALLOWED_ROLES } from '@/types/auth';
 import { getStudents } from '@/lib/students/queries';
 import { getProgrammes } from '@/lib/admissions/queries';
 import { StudentsPageClient } from './StudentsPageClient';
@@ -27,10 +28,8 @@ export default async function StudentsPage({ searchParams }: PageProps) {
     redirect('/login?next=/students');
   }
 
-  // Staff, Facilitators, and Students must NOT access the organisation-wide Student Directory.
-  // Super Admin and Finance Manager (Admissions/Finance Admins) retain access.
-  const allowedRoles = ['Super Admin', 'Finance Manager'];
-  if (!allowedRoles.includes(session.role)) {
+  // Phase 2B.6.24 (DEC-2): Staff, Facilitator, and all Finance roles are strictly denied Students visibility.
+  if (!STUDENTS_ALLOWED_ROLES.includes(session.role)) {
     redirect('/dashboard');
   }
 

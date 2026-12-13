@@ -7,6 +7,13 @@
 import { createServerClient } from '@/lib/supabase/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
 import { getAuthoritativePersonnel } from '@/lib/ess/queries';
+import {
+  ATTENDANCE_ALLOWED_ROLES,
+  ATTENDANCE_CORRECTION_ROLES,
+  FACILITATOR_REPORTS_ALLOWED_ROLES,
+  FACILITATOR_REPORTS_REVIEW_ROLES,
+  TRAINING_SESSIONS_ALLOWED_ROLES,
+} from '@/types/auth';
 import type {
   TrainingSession,
   AttendanceRecord,
@@ -38,16 +45,28 @@ export async function getTrainingCohorts(): Promise<{
       .order('cohort_code', { ascending: false })
       .order('id', { ascending: false });
 
-    if (session) {
-      if (session.role === 'Facilitator') {
-        const personnelRes = await getAuthoritativePersonnel().catch(() => null);
-        const persId = personnelRes?.personnel?.id;
-        if (!persId) {
-          return { data: [], error: null };
-        }
-        query = query.eq('lead_facilitator_id', persId);
-      } else if (session.role === 'Staff' || session.role === 'Student') {
+    if (!session || !FACILITATOR_REPORTS_ALLOWED_ROLES.includes(session.role)) {
+      return { data: [], error: null };
+    }
+
+    if (session.role === 'Facilitator') {
+      const personnelRes = await getAuthoritativePersonnel().catch(() => null);
+      const persId = personnelRes?.personnel?.id;
+      if (!persId) {
         return { data: [], error: null };
+      }
+      // Include cohorts where facilitator is lead OR assigned via training_sessions.facilitator_id
+      const { data: assignedSessions } = await supabase
+        .from('training_sessions')
+        .select('cohort_id')
+        .eq('facilitator_id', persId);
+      const sessionCohortIds = Array.from(
+        new Set((assignedSessions || []).map((s) => s.cohort_id).filter(Boolean))
+      );
+      if (sessionCohortIds.length > 0) {
+        query = query.or(`lead_facilitator_id.eq.${persId},id.in.(${sessionCohortIds.join(',')})`);
+      } else {
+        query = query.eq('lead_facilitator_id', persId);
       }
     }
 
@@ -149,13 +168,13 @@ export async function getTrainingSessions(cohortId?: string): Promise<{
             query = query.eq('facilitator_id', persId);
           }
         }
-      } else if (session.role === 'Staff' || session.role === 'Student') {
+      } else if (!TRAINING_SESSIONS_ALLOWED_ROLES.includes(session.role)) {
         return { data: [], error: null };
       } else if (cohortId) {
         query = query.eq('cohort_id', cohortId);
       }
-    } else if (cohortId) {
-      query = query.eq('cohort_id', cohortId);
+    } else {
+      return { data: [], error: null };
     }
 
     const { data, error } = await query;
@@ -215,34 +234,34 @@ export async function getCohortEnrolmentsWithStudents(cohortId: string): Promise
 }> {
   try {
     const session = await getAuthoritativeSession().catch(() => null);
+    if (!session || !ATTENDANCE_ALLOWED_ROLES.includes(session.role)) {
+      return { data: [], error: 'FORBIDDEN: Role is not authorized to access cohort attendance rosters' };
+    }
+
     const supabase = await createServerClient();
 
-    if (session) {
-      if (session.role === 'Facilitator') {
-        const personnelRes = await getAuthoritativePersonnel().catch(() => null);
-        const persId = personnelRes?.personnel?.id;
-        if (!persId) {
-          return { data: [], error: 'FORBIDDEN: Facilitator profile not found' };
-        }
-        const { data: assignedCohort } = await supabase
-          .from('cohorts')
-          .select('id')
-          .eq('id', cohortId)
-          .eq('lead_facilitator_id', persId)
-          .maybeSingle();
+    if (session.role === 'Facilitator') {
+      const personnelRes = await getAuthoritativePersonnel().catch(() => null);
+      const persId = personnelRes?.personnel?.id;
+      if (!persId) {
+        return { data: [], error: 'FORBIDDEN: Facilitator profile not found' };
+      }
+      const { data: assignedCohort } = await supabase
+        .from('cohorts')
+        .select('id')
+        .eq('id', cohortId)
+        .eq('lead_facilitator_id', persId)
+        .maybeSingle();
 
-        const { data: sessionInCohort } = await supabase
-          .from('training_sessions')
-          .select('id')
-          .eq('cohort_id', cohortId)
-          .eq('facilitator_id', persId)
-          .limit(1);
+      const { data: sessionInCohort } = await supabase
+        .from('training_sessions')
+        .select('id')
+        .eq('cohort_id', cohortId)
+        .eq('facilitator_id', persId)
+        .limit(1);
 
-        if (!assignedCohort && (!sessionInCohort || sessionInCohort.length === 0)) {
-          return { data: [], error: 'FORBIDDEN: You are not assigned to this cohort' };
-        }
-      } else if (session.role === 'Staff' || session.role === 'Student') {
-        return { data: [], error: 'FORBIDDEN: Staff and Students cannot access cohort enrolment registers' };
+      if (!assignedCohort && (!sessionInCohort || sessionInCohort.length === 0)) {
+        return { data: [], error: 'FORBIDDEN: You are not assigned to this cohort' };
       }
     }
 
@@ -314,6 +333,9 @@ export async function getAttendance(
     const session = await getAuthoritativeSession().catch(() => null);
     const supabase = await createServerClient();
 
+    let facilitatorAssignedCohortIds: string[] = [];
+    let facilitatorAssignedSessionIds: string[] = [];
+
     if (session) {
       if (session.role === 'Facilitator') {
         const personnelRes = await getAuthoritativePersonnel().catch(() => null);
@@ -360,10 +382,26 @@ export async function getAttendance(
               return { data: [], error: null };
             }
           }
+        } else {
+          // Scope unfiltered facilitator attendance reads strictly to assigned cohorts or sessions
+          const [leadCohortsRes, assignedSessionsRes] = await Promise.all([
+            supabase.from('cohorts').select('id').eq('lead_facilitator_id', persId),
+            supabase.from('training_sessions').select('id').eq('facilitator_id', persId),
+          ]);
+          facilitatorAssignedCohortIds = (leadCohortsRes.data || []).map((c) => c.id).filter(Boolean);
+          facilitatorAssignedSessionIds = (assignedSessionsRes.data || []).map((s) => s.id).filter(Boolean);
+          if (
+            facilitatorAssignedCohortIds.length === 0 &&
+            facilitatorAssignedSessionIds.length === 0
+          ) {
+            return { data: [], error: null };
+          }
         }
-      } else if (session.role === 'Staff' || session.role === 'Student') {
-        return { data: [], error: null };
+      } else if (!ATTENDANCE_ALLOWED_ROLES.includes(session.role)) {
+        return { data: [], error: 'FORBIDDEN: Role is not authorized to view attendance' };
       }
+    } else {
+      return { data: [], error: 'Unauthorized' };
     }
 
     let query = supabase.from('attendance').select('*');
@@ -372,6 +410,17 @@ export async function getAttendance(
       query = query.eq('session_id', sessionId);
     } else if (cohortId) {
       query = query.eq('cohort_id', cohortId);
+    } else if (session.role === 'Facilitator') {
+      const orClauses: string[] = [];
+      if (facilitatorAssignedCohortIds.length > 0) {
+        orClauses.push(`cohort_id.in.(${facilitatorAssignedCohortIds.join(',')})`);
+      }
+      if (facilitatorAssignedSessionIds.length > 0) {
+        orClauses.push(`session_id.in.(${facilitatorAssignedSessionIds.join(',')})`);
+      }
+      if (orClauses.length > 0) {
+        query = query.or(orClauses.join(','));
+      }
     }
 
     const { data, error } = await query;
@@ -404,6 +453,39 @@ export async function getAttendance(
   }
 }
 
+function mapAttendanceRow(row: {
+  id: string;
+  tenant_id: string;
+  cohort_id: string;
+  session_id: string;
+  enrolment_id: string;
+  attendance_status: string;
+  check_in_at: string | null;
+  check_out_at: string | null;
+  facilitator_note: string | null;
+  recorded_by: string | null;
+  recorded_at: string;
+  updated_at: string;
+  metadata?: Record<string, unknown> | null;
+}): AttendanceRecord {
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    cohortId: row.cohort_id,
+    sessionId: row.session_id,
+    enrolmentId: row.enrolment_id,
+    attendanceStatus: row.attendance_status as AttendanceStatus,
+    checkInAt: row.check_in_at,
+    checkOutAt: row.check_out_at,
+    facilitatorNote: row.facilitator_note,
+    recordedBy: row.recorded_by,
+    recordedAt: row.recorded_at,
+    updatedAt: row.updated_at,
+    metadata: row.metadata || {},
+    correctionReason: row.metadata?.correctionReason as string | undefined,
+  };
+}
+
 export async function saveAttendance(record: {
   sessionId: string;
   enrolmentId: string;
@@ -411,14 +493,19 @@ export async function saveAttendance(record: {
   facilitatorNote?: string;
   checkInAt?: string | null;
   checkOutAt?: string | null;
-}): Promise<{ data: AttendanceRecord | null; error: string | null }> {
+}): Promise<{
+  data: AttendanceRecord | null;
+  error: string | null;
+  alreadyRecorded?: boolean;
+  code?: string;
+}> {
   try {
     const session = await getAuthoritativeSession();
     if (!session || !session.user) {
       return { data: null, error: 'Unauthorized: login required' };
     }
 
-    if (session.role === 'Staff' || session.role === 'Student') {
+    if (!ATTENDANCE_ALLOWED_ROLES.includes(session.role)) {
       return { data: null, error: 'FORBIDDEN: Role not authorized to record attendance' };
     }
 
@@ -476,60 +563,45 @@ export async function saveAttendance(record: {
       return {
         data: null,
         error: "COHORT_MISMATCH: Student is not enrolled in this session's cohort",
+        code: 'COHORT_MISMATCH',
       };
     }
 
     const now = new Date().toISOString();
     const attendanceId = `att_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
-    // Check if attendance already exists for this (session_id, enrolment_id)
-    const { data: existing } = await supabase
+    // 3. Check if attendance already exists for this (session_id, enrolment_id)
+    const { data: existing, error: existingErr } = await supabase
       .from('attendance')
-      .select('id')
+      .select('*')
       .eq('session_id', record.sessionId)
       .eq('enrolment_id', record.enrolmentId)
       .maybeSingle();
 
+    if (existingErr) {
+      return { data: null, error: existingErr.message };
+    }
+
     if (existing) {
-      // Update existing record
-      const { data: updated, error: uErr } = await supabase
-        .from('attendance')
-        .update({
-          attendance_status: record.attendanceStatus,
-          facilitator_note: record.facilitatorNote ?? null,
-          check_in_at: record.checkInAt ?? null,
-          check_out_at: record.checkOutAt ?? null,
-          updated_at: now,
-        })
-        .eq('id', existing.id)
-        .select()
-        .single();
-
-      if (uErr) {
-        return { data: null, error: uErr.message };
+      const mappedExisting = mapAttendanceRow(existing);
+      // Case 2 — Identical attendance_status: idempotent retry, ZERO UPDATE executed
+      if (existing.attendance_status === record.attendanceStatus) {
+        return {
+          data: mappedExisting,
+          error: null,
+          alreadyRecorded: true,
+        };
       }
-
+      // Case 3 — Conflicting attendance_status: NEVER execute un-audited UPDATE in saveAttendance()
+      // (Decision A.2: UPDATE is strictly Super Admin audited correction via correctAttendance()).
       return {
-        data: {
-          id: updated.id,
-          tenantId: updated.tenant_id,
-          cohortId: updated.cohort_id,
-          sessionId: updated.session_id,
-          enrolmentId: updated.enrolment_id,
-          attendanceStatus: updated.attendance_status as AttendanceStatus,
-          checkInAt: updated.check_in_at,
-          checkOutAt: updated.check_out_at,
-          facilitatorNote: updated.facilitator_note,
-          recordedBy: updated.recorded_by,
-          recordedAt: updated.recorded_at,
-          updatedAt: updated.updated_at,
-          metadata: updated.metadata || {},
-        },
-        error: null,
+        data: mappedExisting,
+        error: `ATTENDANCE_ALREADY_RECORDED: Attendance for this learner in this session has already been recorded as '${existing.attendance_status}'. A Super Administrator must apply an audited correction with a documented reason.`,
+        code: 'ATTENDANCE_ALREADY_RECORDED',
       };
     }
 
-    // Insert new record
+    // 4. Case 1 — Insert new attendance record (attendance_facilitator_insert)
     const { data: created, error: insErr } = await supabase
       .from('attendance')
       .insert({
@@ -551,26 +623,41 @@ export async function saveAttendance(record: {
       .single();
 
     if (insErr) {
+      // Composite FK fk_attendance_enrolment_cohort violation -> clean COHORT_MISMATCH
+      if (insErr.code === '23503') {
+        return {
+          data: null,
+          error: "COHORT_MISMATCH: Referenced enrolment does not exist or does not belong to this session's cohort",
+          code: 'COHORT_MISMATCH',
+        };
+      }
+      // Concurrent duplicate insert race -> re-read and classify idempotent vs conflict
+      if (insErr.code === '23505') {
+        const { data: raced } = await supabase
+          .from('attendance')
+          .select('*')
+          .eq('session_id', record.sessionId)
+          .eq('enrolment_id', record.enrolmentId)
+          .maybeSingle();
+
+        if (raced) {
+          const mappedRaced = mapAttendanceRow(raced);
+          if (raced.attendance_status === record.attendanceStatus) {
+            return { data: mappedRaced, error: null, alreadyRecorded: true };
+          }
+          return {
+            data: mappedRaced,
+            error: `ATTENDANCE_ALREADY_RECORDED: Attendance for this learner in this session has already been recorded as '${raced.attendance_status}'. A Super Administrator must apply an audited correction with a documented reason.`,
+            code: 'ATTENDANCE_ALREADY_RECORDED',
+          };
+        }
+      }
       console.error('[saveAttendance error]', insErr.message);
       return { data: null, error: insErr.message };
     }
 
     return {
-      data: {
-        id: created.id,
-        tenantId: created.tenant_id,
-        cohortId: created.cohort_id,
-        sessionId: created.session_id,
-        enrolmentId: created.enrolment_id,
-        attendanceStatus: created.attendance_status as AttendanceStatus,
-        checkInAt: created.check_in_at,
-        checkOutAt: created.check_out_at,
-        facilitatorNote: created.facilitator_note,
-        recordedBy: created.recorded_by,
-        recordedAt: created.recorded_at,
-        updatedAt: created.updated_at,
-        metadata: created.metadata || {},
-      },
+      data: mapAttendanceRow(created),
       error: null,
     };
   } catch (err: unknown) {
@@ -596,8 +683,7 @@ export async function correctAttendance(
     const session = await getAuthoritativeSession();
     if (!session || !session.user) return { data: null, error: 'Unauthorized' };
 
-    const allowedCorrectionRoles = ['Super Admin', 'Finance Manager'];
-    if (!allowedCorrectionRoles.includes(session.role)) {
+    if (!ATTENDANCE_CORRECTION_ROLES.includes(session.role)) {
       return { data: null, error: 'FORBIDDEN: Only administrators may correct historical attendance records' };
     }
 
@@ -675,6 +761,9 @@ export async function submitSessionAttendance(
     if (session.role === 'Facilitator') {
       const personnelRes = await getAuthoritativePersonnel().catch(() => null);
       const persId = personnelRes?.personnel?.id;
+      if (!persId) {
+        return { success: false, error: 'FORBIDDEN: Facilitator profile not found' };
+      }
       const { data: sessionRow } = await supabase
         .from('training_sessions')
         .select('facilitator_id, cohort_id')
@@ -695,7 +784,7 @@ export async function submitSessionAttendance(
           return { success: false, error: 'FORBIDDEN: You are not assigned to this session' };
         }
       }
-    } else if (!['Super Admin', 'Finance Manager'].includes(session.role)) {
+    } else if (!ATTENDANCE_ALLOWED_ROLES.includes(session.role)) {
       return { success: false, error: 'FORBIDDEN: Insufficient permissions to finalize session' };
     }
 
@@ -879,9 +968,11 @@ export async function getFacilitatorReports(filters?: {
           return { data: [], error: null };
         }
         query = query.eq('facilitator_id', persId);
-      } else if (session.role === 'Staff' || session.role === 'Student') {
+      } else if (!FACILITATOR_REPORTS_ALLOWED_ROLES.includes(session.role)) {
         return { data: [], error: null };
       }
+    } else {
+      return { data: [], error: null };
     }
 
     if (filters?.cohortId && filters.cohortId !== 'ALL') {
@@ -988,7 +1079,7 @@ export async function saveFacilitatorReport(data: {
     const session = await getAuthoritativeSession();
     if (!session || !session.user) return { data: null, error: 'Unauthorized: login required' };
 
-    if (session.role === 'Staff' || session.role === 'Student') {
+    if (!FACILITATOR_REPORTS_ALLOWED_ROLES.includes(session.role)) {
       return { data: null, error: 'FORBIDDEN: Role not authorized to submit reports' };
     }
 
@@ -1161,8 +1252,7 @@ export async function reviewFacilitatorReport(
     const session = await getAuthoritativeSession();
     if (!session || !session.user) return { success: false, error: 'Unauthorized: login required' };
 
-    const allowedReviewRoles = ['Super Admin', 'Finance Manager'];
-    if (!allowedReviewRoles.includes(session.role)) {
+    if (!FACILITATOR_REPORTS_REVIEW_ROLES.includes(session.role)) {
       return { success: false, error: 'FORBIDDEN: Only administrators may review and sign off facilitator reports' };
     }
 

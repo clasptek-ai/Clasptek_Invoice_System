@@ -5,6 +5,7 @@
 
 import { redirect } from 'next/navigation';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { ENROLMENTS_ALLOWED_ROLES } from '@/types/auth';
 import { getEnrolments, getCohorts } from '@/lib/academics/queries';
 import { EnrolmentsPageClient } from './EnrolmentsPageClient';
 
@@ -25,10 +26,8 @@ export default async function EnrolmentsPage({ searchParams }: PageProps) {
     redirect('/login?next=/enrolments');
   }
 
-  // Facilitators, Students, and Staff must NOT access the organisation-wide Enrolments administration screen.
-  // Super Admin and Finance Manager retain access.
-  const allowedRoles = ['Super Admin', 'Finance Manager'];
-  if (!allowedRoles.includes(session.role)) {
+  // Phase 2B.6.24 (DEC-2): Enrolments administration is strictly Super Admin only.
+  if (!ENROLMENTS_ALLOWED_ROLES.includes(session.role)) {
     redirect('/dashboard');
   }
 

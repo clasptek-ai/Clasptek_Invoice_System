@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { ENQUIRIES_ALLOWED_ROLES } from '@/types/auth';
 import { getEnquiryById, getEnquiryHistory } from '@/lib/admissions/queries';
 
 export async function GET(
@@ -12,8 +13,8 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const allowedRoles = ['Super Admin', 'Finance Manager', 'Finance Staff'];
-    if (!allowedRoles.includes(session.role)) {
+    // Phase 2B.6.24 (DEC-2): Strictly Super Admin only
+    if (!ENQUIRIES_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json({ error: 'Forbidden: Insufficient permissions' }, { status: 403 });
     }
 

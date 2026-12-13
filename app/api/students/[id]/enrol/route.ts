@@ -15,6 +15,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { ENROLMENTS_ALLOWED_ROLES } from '@/types/auth';
 import { createServerClient } from '@/lib/supabase/server';
 import { createStudentEnrolment } from '@/lib/students/mutations';
 
@@ -34,8 +35,7 @@ export async function POST(
     // 2. Strict Role Verification
     // Authorized: Super Admin
     // Strictly Denied: Finance Manager, Finance Staff, Finance Viewer, Staff, Facilitator, Student
-    const authorizedRoles = ['Super Admin'];
-    if (!authorizedRoles.includes(session.role)) {
+    if (!ENROLMENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         {
           error: `Forbidden: Role '${session.role}' is not authorized to enrol students. Only Super Admin can manage enrolments.`,

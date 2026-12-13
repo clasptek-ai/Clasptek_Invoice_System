@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createEnquiry, getEnquiries } from '../../../../lib/admissions/queries';
 import { getAuthoritativeSession } from '../../../../lib/auth/server';
+import { ENQUIRIES_ALLOWED_ROLES } from '@/types/auth';
 import type { EnquiryStatus } from '../../../../types/admissions';
 
 export const dynamic = 'force-dynamic';
@@ -12,8 +13,8 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const allowedRoles = ['Super Admin', 'Finance Manager', 'Finance Staff'];
-    if (!allowedRoles.includes(session.role)) {
+    // Phase 2B.6.24 (DEC-2): Strictly Super Admin only — Finance roles, Staff, Facilitators, and Students denied
+    if (!ENQUIRIES_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         { error: 'Forbidden: Insufficient permissions' },
         { status: 403 }
@@ -54,9 +55,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Role check
-    const allowedRoles = ['Super Admin', 'Finance Manager', 'Finance Staff'];
-    if (!allowedRoles.includes(session.role)) {
+    // Phase 2B.6.24 (DEC-2): Strictly Super Admin only — Finance roles, Staff, Facilitators, and Students denied
+    if (!ENQUIRIES_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         { error: 'Forbidden: Insufficient permissions to create prospect enquiries' },
         { status: 403 }

@@ -945,8 +945,9 @@ async function authenticateCaller(req) {
     };
   }
 
-  const { supabaseUrl, secretKey } = resolveSupabaseConfig();
-  if (!secretKey || !supabaseUrl) {
+  const { supabaseUrl, secretKey, anonKey } = resolveSupabaseConfig();
+  const authApiKey = anonKey || secretKey;
+  if (!authApiKey || !supabaseUrl) {
     if (process.env.NODE_ENV === 'test' || process.env.CLASPTEK_TEST_MODE === 'true') {
       return {
         authenticated: true,
@@ -958,11 +959,21 @@ async function authenticateCaller(req) {
     return { authenticated: false, error: 'CONFIGURATION_ERROR', message: 'Server Supabase configuration missing' };
   }
 
+  const CANONICAL_DB_ROLES = new Set([
+    'SUPER_ADMIN',
+    'FINANCE_MANAGER',
+    'FINANCE_STAFF',
+    'FINANCE_VIEWER',
+    'STAFF',
+    'FACILITATOR',
+    'STUDENT'
+  ]);
+
   try {
     const userRes = await httpsRequest(`${supabaseUrl}/auth/v1/user`, {
       method: 'GET',
       headers: {
-        'apikey': secretKey,
+        'apikey': authApiKey,
         'Authorization': `Bearer ${token}`
       }
     });
@@ -973,13 +984,17 @@ async function authenticateCaller(req) {
 
     const callerUser = userRes.body;
 
-    // C253 / DEF-C252-04: Fail closed if caller has no active tenant membership.
-    // Never fall back to an arbitrary default tenant ID or default STAFF role for unmapped/suspended users.
+    // H10C / DEC-H10C-01 & M1 D6/D7: Query public.tenant_memberships strictly under the
+    // caller's validated authenticated JWT (never service_role). Compatible with companion
+    // RLS policy memberships_own_read (USING (user_id = auth.uid())).
     const memberRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${callerUser.id}&status=eq.active&select=tenant_id,role`,
+      `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${encodeURIComponent(callerUser.id)}&status=eq.active&select=tenant_id,role,status`,
       {
         method: 'GET',
-        headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` }
+        headers: {
+          'apikey': authApiKey,
+          'Authorization': `Bearer ${token}`
+        }
       }
     );
 
@@ -991,24 +1006,44 @@ async function authenticateCaller(req) {
       };
     }
 
-    // If a specific tenantId was requested in headers or query, verify user has active membership in it
-    const reqTenantId = req.headers?.['x-tenant-id'] || req.headers?.['X-Tenant-Id'] || req.query?.tenant_id || req.query?.tenantId;
-    let activeMember = memberRes.body[0];
+    const activeMemberships = memberRes.body.filter(
+      m => m && String(m.status || 'active').toLowerCase() === 'active' && m.tenant_id
+    );
+    if (activeMemberships.length === 0) {
+      return {
+        authenticated: false,
+        error: 'NO_ACTIVE_MEMBERSHIP',
+        message: 'Forbidden: No active organization membership found for this user account.'
+      };
+    }
+
+    // Explicit tenant selection (fail closed on unmatched tenant or ambiguous multi-tenant context)
+    const rawReqTenantId = req.headers?.['x-tenant-id'] || req.headers?.['X-Tenant-Id'] || req.query?.tenant_id || req.query?.tenantId;
+    const reqTenantId = typeof rawReqTenantId === 'string' && rawReqTenantId.trim() ? rawReqTenantId.trim() : null;
+
+    let activeMember = null;
     if (reqTenantId) {
-      const match = memberRes.body.find(m => m.tenant_id === reqTenantId);
-      if (match) {
-        activeMember = match;
-      } else {
+      const match = activeMemberships.find(m => String(m.tenant_id).trim() === reqTenantId);
+      if (!match) {
         return {
           authenticated: false,
           error: 'TENANT_MISMATCH',
           message: 'Forbidden: Caller is not an active member of the requested tenant.'
         };
       }
+      activeMember = match;
+    } else if (activeMemberships.length === 1) {
+      activeMember = activeMemberships[0];
+    } else {
+      return {
+        authenticated: false,
+        error: 'TENANT_SELECTION_REQUIRED',
+        message: 'Forbidden: Explicit x-tenant-id selection is required for multi-tenant accounts.'
+      };
     }
 
-    const tenantId = activeMember.tenant_id;
-    const role = activeMember.role || 'STAFF';
+    const tenantId = String(activeMember.tenant_id || '').trim();
+    const normalizedRole = String(activeMember.role || '').trim().toUpperCase();
 
     if (!tenantId) {
       return {
@@ -1018,11 +1053,19 @@ async function authenticateCaller(req) {
       };
     }
 
+    if (!CANONICAL_DB_ROLES.has(normalizedRole)) {
+      return {
+        authenticated: false,
+        error: 'INVALID_ROLE',
+        message: 'Forbidden: Unrecognized membership role.'
+      };
+    }
+
     return {
       authenticated: true,
       user: callerUser,
       tenantId,
-      role
+      role: normalizedRole
     };
   } catch (err) {
     return { authenticated: false, error: 'AUTH_FAILED', message: err.message };

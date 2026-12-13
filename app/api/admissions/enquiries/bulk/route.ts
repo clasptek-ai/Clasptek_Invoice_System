@@ -6,6 +6,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { ENQUIRIES_ALLOWED_ROLES, ENQUIRIES_DELETE_ROLES } from '@/types/auth';
 import {
   checkEnquiriesDependencies,
   bulkUpdateEnquiriesStatus,
@@ -22,8 +23,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const allowedRoles = ['Super Admin', 'Finance Manager', 'Finance Staff'];
-    if (!allowedRoles.includes(session.role)) {
+    // Phase 2B.6.24 (DEC-2): Strictly Super Admin only
+    if (!ENQUIRIES_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         { error: 'Forbidden: Insufficient permissions for admissions management.' },
         { status: 403 }
@@ -60,8 +61,8 @@ export async function POST(request: NextRequest) {
     }
 
     if (action === 'DELETE') {
-      // Deletion requires Super Admin
-      if (!['Super Admin'].includes(session.role)) {
+      // Deletion requires Super Admin (ENQUIRIES_DELETE_ROLES)
+      if (!ENQUIRIES_DELETE_ROLES.includes(session.role)) {
         return NextResponse.json(
           { error: 'Forbidden: Role not authorized to delete enquiries. Only Super Admin can delete enquiries.' },
           { status: 403 }

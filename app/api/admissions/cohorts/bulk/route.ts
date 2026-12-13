@@ -1,7 +1,8 @@
 /**
  * app/api/admissions/cohorts/bulk/route.ts
  * Bulk status update and safe lifecycle endpoint for training cohorts.
- * Enforces referential protection: blocks deletion if students are enrolled.
+ * Enforces referential protection: blocks deletion if students are enrolled
+ * or meetings reference the cohort (fail-closed; DB FK ON DELETE RESTRICT is authoritative).
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -10,10 +11,58 @@ import { createServerClient } from '@/lib/supabase/server';
 
 export const dynamic = 'force-dynamic';
 
+function isValidNonNegativeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+type CohortDependencyCheckResult =
+  | {
+      available: true;
+      enrolmentCount: number;
+      meetingCount: number;
+      totalDependencies: number;
+    }
+  | {
+      available: false;
+    };
+
+async function verifyCohortDependencies(
+  supabase: Awaited<ReturnType<typeof createServerClient>>,
+  cohortId: string,
+  tenantId: string
+): Promise<CohortDependencyCheckResult> {
+  const { count: enrolmentCount, error: enrolErr } = await supabase
+    .from('enrolments')
+    .select('id', { count: 'exact', head: true })
+    .eq('cohort_id', cohortId)
+    .eq('tenant_id', tenantId);
+
+  if (enrolErr || !isValidNonNegativeCount(enrolmentCount)) {
+    return { available: false };
+  }
+
+  const { count: meetingCount, error: mtgErr } = await supabase
+    .from('meetings')
+    .select('id', { count: 'exact', head: true })
+    .eq('cohort_id', cohortId)
+    .eq('tenant_id', tenantId);
+
+  if (mtgErr || !isValidNonNegativeCount(meetingCount)) {
+    return { available: false };
+  }
+
+  return {
+    available: true,
+    enrolmentCount,
+    meetingCount,
+    totalDependencies: enrolmentCount + meetingCount,
+  };
+}
+
 export async function POST(request: NextRequest) {
   try {
     const session = await getAuthoritativeSession();
-    if (!session?.user?.id) {
+    if (!session?.user?.id || !session?.tenantId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
@@ -38,36 +87,55 @@ export async function POST(request: NextRequest) {
     const supabase = await createServerClient();
 
     if (action === 'CHECK_DEPENDENCIES') {
-      const { data: cohorts } = await supabase
+      const { data: cohorts, error: cohortsErr } = await supabase
         .from('cohorts')
         .select('id, cohort_code, name')
         .in('id', cohortIds)
         .eq('tenant_id', session.tenantId);
 
-      const reports = await Promise.all(
-        (cohorts || []).map(async (c) => {
-          const { count: enrolmentCount } = await supabase
-            .from('enrolments')
-            .select('id', { count: 'exact', head: true })
-            .eq('cohort_id', c.id)
-            .eq('tenant_id', session.tenantId);
+      if (cohortsErr) {
+        return NextResponse.json(
+          {
+            ok: false,
+            dependencyCheckUnavailable: true,
+            error: 'Unable to verify cohort dependencies at this time.',
+          },
+          { status: 503 }
+        );
+      }
 
-          const totalDeps = enrolmentCount || 0;
-          const canDelete = totalDeps === 0;
+      const reports = [];
+      for (const c of cohorts || []) {
+        const depCheck = await verifyCohortDependencies(supabase, c.id, session.tenantId);
+        if (!depCheck.available) {
+          return NextResponse.json(
+            {
+              ok: false,
+              dependencyCheckUnavailable: true,
+              error: 'Unable to verify cohort dependencies at this time. Deletion is blocked.',
+            },
+            { status: 503 }
+          );
+        }
 
-          return {
-            id: c.id,
-            identifier: `${c.cohort_code} (${c.name})`,
-            canDelete,
-            blockedReason: !canDelete
-              ? `Cohort has ${enrolmentCount} enrolled student(s). Delete is blocked. Use Close/Archive instead.`
-              : null,
-            dependencies: [
-              { label: 'Enrolled Students', count: enrolmentCount || 0 },
-            ],
-          };
-        })
-      );
+        const canDelete = depCheck.totalDependencies === 0;
+        const reasons: string[] = [];
+        if (depCheck.enrolmentCount > 0) reasons.push(`${depCheck.enrolmentCount} enrolled student(s)`);
+        if (depCheck.meetingCount > 0) reasons.push(`${depCheck.meetingCount} meeting(s)`);
+
+        reports.push({
+          id: c.id,
+          identifier: `${c.cohort_code} (${c.name})`,
+          canDelete,
+          blockedReason: !canDelete
+            ? `Cohort has ${reasons.join(' and ')}. Delete is blocked. Use Close/Archive instead.`
+            : null,
+          dependencies: [
+            { label: 'Enrolled Students', count: depCheck.enrolmentCount },
+            { label: 'Meetings', count: depCheck.meetingCount },
+          ],
+        });
+      }
 
       return NextResponse.json({ ok: true, reports });
     }
@@ -99,32 +167,71 @@ export async function POST(request: NextRequest) {
 
     if (action === 'DELETE') {
       for (const id of cohortIds) {
-        const { count: eCount } = await supabase
-          .from('enrolments')
-          .select('id', { count: 'exact', head: true })
-          .eq('cohort_id', id)
-          .eq('tenant_id', session.tenantId);
-
-        if ((eCount || 0) > 0) {
+        const depCheck = await verifyCohortDependencies(supabase, id, session.tenantId);
+        if (!depCheck.available) {
           return NextResponse.json(
-            { error: `Cannot delete cohort: ${eCount} student enrolment(s) exist. Transition to COMPLETED or ARCHIVED instead.` },
-            { status: 400 }
+            {
+              ok: false,
+              dependencyCheckUnavailable: true,
+              error: 'Deletion blocked: unable to verify cohort dependencies at this time. Use Close/Archive instead.',
+            },
+            { status: 503 }
+          );
+        }
+
+        if (depCheck.totalDependencies > 0) {
+          const reasons: string[] = [];
+          if (depCheck.enrolmentCount > 0) reasons.push(`${depCheck.enrolmentCount} student enrolment(s)`);
+          if (depCheck.meetingCount > 0) reasons.push(`${depCheck.meetingCount} meeting record(s)`);
+
+          return NextResponse.json(
+            {
+              ok: false,
+              code: 'DEPENDENCIES_EXIST',
+              error: `Cannot delete cohort: ${reasons.join(' and ')} exist. Transition to COMPLETED or ARCHIVED instead.`,
+            },
+            { status: 409 }
           );
         }
       }
 
-      const { error } = await supabase
+      const { error, count: deletedCount } = await supabase
         .from('cohorts')
-        .delete()
+        .delete({ count: 'exact' })
         .in('id', cohortIds)
         .eq('tenant_id', session.tenantId);
+
       if (error) {
+        if ((error as { code?: string }).code === '23503') {
+          return NextResponse.json(
+            {
+              ok: false,
+              code: 'DEPENDENCIES_EXIST',
+              error: 'Cannot delete cohort because dependent records exist (e.g., enrolments, meetings, or training sessions). Transition to COMPLETED or ARCHIVED instead.',
+            },
+            { status: 409 }
+          );
+        }
         return NextResponse.json({ error: error.message }, { status: 500 });
+      }
+
+      if (!isValidNonNegativeCount(deletedCount) || deletedCount === 0) {
+        return NextResponse.json(
+          {
+            ok: false,
+            code: 'NOT_FOUND_OR_UNAUTHORIZED',
+            error: 'No matching cohort record was deleted in this tenant.',
+          },
+          { status: 404 }
+        );
       }
 
       return NextResponse.json({
         ok: true,
-        message: `Successfully deleted ${cohortIds.length} cohort record(s).`,
+        deletedCount,
+        requestedCount: cohortIds.length,
+        partial: deletedCount < cohortIds.length,
+        message: `Successfully deleted ${deletedCount} cohort record(s).`,
       });
     }
 

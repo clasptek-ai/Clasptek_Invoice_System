@@ -5,13 +5,14 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth/server';
+import { CERTIFICATES_ALLOWED_ROLES } from '@/types/auth';
 import { getCertificates, issueCertificate } from '@/lib/certificates/certificate-queries';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
   const auth = await requireAuth(request, {
-    allowedRoles: ['Super Admin', 'Finance Manager', 'Finance Staff', 'Staff', 'Facilitator'],
+    allowedRoles: CERTIFICATES_ALLOWED_ROLES,
   });
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -42,7 +43,7 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   const auth = await requireAuth(request, {
-    allowedRoles: ['Super Admin', 'Finance Manager', 'Staff'],
+    allowedRoles: CERTIFICATES_ALLOWED_ROLES,
   });
   if (auth.errorResponse) return auth.errorResponse;
 

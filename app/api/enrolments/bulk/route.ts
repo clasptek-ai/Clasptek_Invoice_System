@@ -7,6 +7,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { ENROLMENTS_ALLOWED_ROLES } from '@/types/auth';
 import { createServerClient } from '@/lib/supabase/server';
 
 export const dynamic = 'force-dynamic';
@@ -18,8 +19,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const allowedRoles = ['Super Admin'];
-    if (!allowedRoles.includes(session.role)) {
+    if (!ENROLMENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         { error: 'Forbidden: Role not authorized for enrolment management. Only Super Admin can manage enrolments.' },
         { status: 403 }

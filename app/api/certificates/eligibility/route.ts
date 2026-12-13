@@ -6,6 +6,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth/server';
+import { CERTIFICATES_ALLOWED_ROLES } from '@/types/auth';
 import {
   getCertificateEligibilityList,
   verifyEnrolmentCompletion,
@@ -16,7 +17,7 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
   const auth = await requireAuth(request, {
-    allowedRoles: ['Super Admin', 'Finance Manager', 'Finance Staff', 'Staff', 'Facilitator'],
+    allowedRoles: CERTIFICATES_ALLOWED_ROLES,
   });
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -54,7 +55,7 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   const auth = await requireAuth(request, {
-    allowedRoles: ['Super Admin', 'Finance Manager', 'Finance Staff', 'Staff', 'Facilitator'],
+    allowedRoles: CERTIFICATES_ALLOWED_ROLES,
   });
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -98,6 +99,12 @@ export async function POST(request: NextRequest) {
     }
 
     if (action === 'override') {
+      if (!CERTIFICATES_ALLOWED_ROLES.includes(auth.session.role)) {
+        return NextResponse.json(
+          { success: false, error: 'Forbidden: Only Super Admin may grant completion overrides.' },
+          { status: 403 }
+        );
+      }
       if (!body.enrolmentId) {
         return NextResponse.json({ success: false, error: 'Enrolment ID is required' }, { status: 400 });
       }

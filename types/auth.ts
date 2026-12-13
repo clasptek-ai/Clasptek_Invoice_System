@@ -29,6 +29,25 @@ export const ADMIN_ROLES: UserRole[] = ['Super Admin', 'Finance Manager'];
 export const FINANCE_ROLES: UserRole[] = ['Super Admin', 'Finance Manager', 'Finance Staff', 'Finance Viewer'];
 export const STAFF_ROLES: UserRole[] = ['Super Admin', 'Finance Manager', 'Finance Staff', 'Staff', 'Facilitator'];
 
+// Authoritative RBAC Matrix (Phase 2B.6.24 / AUTH-1 — Operator Confirmed DEC-2 & Decisions A.1–C.4):
+// Staff, Facilitator, Finance Staff, Finance Manager, Finance Viewer, and Student are denied
+// Enquiries, Students, Enrolments administration, and Certificates administration.
+export const ENQUIRIES_ALLOWED_ROLES: UserRole[] = ['Super Admin'];
+export const ENQUIRIES_DELETE_ROLES: UserRole[] = ['Super Admin'];
+export const ENQUIRIES_REGISTER_STUDENT_ROLES: UserRole[] = ['Super Admin'];
+export const STUDENTS_ALLOWED_ROLES: UserRole[] = ['Super Admin'];
+export const ENROLMENTS_ALLOWED_ROLES: UserRole[] = ['Super Admin'];
+export const CERTIFICATES_ALLOWED_ROLES: UserRole[] = ['Super Admin'];
+export const ATTENDANCE_ALLOWED_ROLES: UserRole[] = ['Super Admin', 'Facilitator'];
+export const ATTENDANCE_CORRECTION_ROLES: UserRole[] = ['Super Admin'];
+// Preserved unchanged per Phase 2B.6.24 boundary (Finance Manager review/session access not altered):
+export const FACILITATOR_REPORTS_ALLOWED_ROLES: UserRole[] = ['Super Admin', 'Finance Manager', 'Facilitator'];
+export const FACILITATOR_REPORTS_REVIEW_ROLES: UserRole[] = ['Super Admin', 'Finance Manager'];
+export const TRAINING_SESSIONS_ALLOWED_ROLES: UserRole[] = ['Super Admin', 'Finance Manager', 'Facilitator'];
+
+// Strictly aligned with PostgreSQL public.tenant_memberships_role_check (7 canonical roles ONLY).
+// Unrecognized aliases such as 'ADMIN' or 'ADMINISTRATOR' are intentionally NOT mapped to 'Super Admin'
+// because public.is_super_admin() only authorizes exact 'SUPER_ADMIN'.
 export const CANONICAL_ROLES: Record<string, UserRole> = {
   SUPER_ADMIN: 'Super Admin',
   'SUPER ADMIN': 'Super Admin',
@@ -86,10 +105,25 @@ export function resolveCanonicalRoleToDbRole(
   return { role: canonicalRole, dbRole };
 }
 
+/**
+ * Strictly resolves a raw role string to a canonical UserRole, or null if unrecognized.
+ * Use in server-side authentication guards so unknown roles fail closed rather than gaining privileges.
+ */
+export function resolveCanonicalRole(rawRole: string | null | undefined): UserRole | null {
+  if (typeof rawRole !== 'string') return null;
+  const trimmed = rawRole.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+  const clean = upper.replace(/[\s-]+/g, '_');
+  return CANONICAL_ROLES[clean] ?? CANONICAL_ROLES[upper] ?? null;
+}
+
+/**
+ * Normalizes a role representation into the canonical UserRole union.
+ * Unknown or empty values fall back to least-privileged 'Student' (never elevated to 'Staff').
+ */
 export function normalizeRole(rawRole: string | null | undefined): UserRole {
-  if (!rawRole) return 'Staff';
-  const clean = rawRole.trim().toUpperCase().replace(/[\s-]+/g, '_');
-  return CANONICAL_ROLES[clean] || (CANONICAL_ROLES[rawRole.trim().toUpperCase()] ?? 'Staff');
+  return resolveCanonicalRole(rawRole) ?? 'Student';
 }
 
 // ─── User Profile ─────────────────────────────────────────────────────────────
@@ -165,4 +199,24 @@ export function isSuperAdmin(role: UserRole | null): boolean {
 
 export function isFinanceRole(role: UserRole | null): boolean {
   return role !== null && FINANCE_ROLES.includes(role);
+}
+
+export function canAccessEnquiries(role: UserRole | null): boolean {
+  return role !== null && ENQUIRIES_ALLOWED_ROLES.includes(role);
+}
+
+export function canAccessStudents(role: UserRole | null): boolean {
+  return role !== null && STUDENTS_ALLOWED_ROLES.includes(role);
+}
+
+export function canAccessEnrolments(role: UserRole | null): boolean {
+  return role !== null && ENROLMENTS_ALLOWED_ROLES.includes(role);
+}
+
+export function canAccessCertificates(role: UserRole | null): boolean {
+  return role !== null && CERTIFICATES_ALLOWED_ROLES.includes(role);
+}
+
+export function canAccessAttendance(role: UserRole | null): boolean {
+  return role !== null && ATTENDANCE_ALLOWED_ROLES.includes(role);
 }

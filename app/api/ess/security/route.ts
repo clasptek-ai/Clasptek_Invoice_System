@@ -38,8 +38,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Write immutable audit log
-    await supabase.from('finance_audit_log').insert({
+    // Write immutable audit log (Prefer: return=minimal — avoids SELECT RLS on RETURNING for non-finance employees)
+    const { error: auditErr } = await supabase.from('finance_audit_log').insert({
+      id: `aud_pwd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       tenant_id: session.tenantId,
       action: 'PASSWORD_CHANGE',
       entity_type: 'user',
@@ -51,7 +52,11 @@ export async function POST(request: NextRequest) {
       actor_id: session.user.id,
       actor_role: session.role,
       source: 'EMPLOYEE_SELF_SERVICE',
-    }).select().maybeSingle();
+    });
+
+    if (auditErr) {
+      console.warn('[POST /api/ess/security] Audit log insert warning:', auditErr.message);
+    }
 
     return NextResponse.json({
       success: true,

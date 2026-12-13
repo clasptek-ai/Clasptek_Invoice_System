@@ -11,37 +11,17 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerClient } from '@/lib/supabase/server';
-import type { UserRole } from '@/types/auth';
+import {
+  CANONICAL_ROLES,
+  normalizeRole,
+  resolveCanonicalRole,
+  type UserRole,
+} from '@/types/auth';
 import type { User } from '@supabase/supabase-js';
 
 export const DEFAULT_TENANT_ID = 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6';
 
-export const CANONICAL_ROLES: Record<string, UserRole> = {
-  SUPER_ADMIN: 'Super Admin',
-  'SUPER ADMIN': 'Super Admin',
-  ADMIN: 'Super Admin',
-  ADMINISTRATOR: 'Super Admin',
-  FINANCE_MANAGER: 'Finance Manager',
-  'FINANCE MANAGER': 'Finance Manager',
-  FINANCE_STAFF: 'Finance Staff',
-  'FINANCE STAFF': 'Finance Staff',
-  STAFF: 'Staff',
-  ADMISSIONS: 'Staff',
-  ADMISSIONS_STAFF: 'Staff',
-  FACILITATOR: 'Facilitator',
-  FINANCE_VIEWER: 'Finance Viewer',
-  'FINANCE VIEWER': 'Finance Viewer',
-  STUDENT: 'Student',
-};
-
-/**
- * Normalizes any role representation into the canonical UserRole union.
- */
-export function normalizeRole(rawRole: string | null | undefined): UserRole {
-  if (!rawRole) return 'Staff';
-  const clean = rawRole.trim().toUpperCase().replace(/[\s-]+/g, '_');
-  return CANONICAL_ROLES[clean] || (CANONICAL_ROLES[rawRole.trim().toUpperCase()] ?? 'Staff');
-}
+export { CANONICAL_ROLES, normalizeRole, resolveCanonicalRole };
 
 export interface AuthoritativeSession {
   user: User;
@@ -53,12 +33,87 @@ export interface AuthoritativeSessionOptions {
   requestedTenantId?: string | null;
 }
 
+export interface MembershipRecord {
+  role?: string | null;
+  tenant_id?: string | null;
+  status?: string | null;
+}
+
+export interface ResolvedMembership {
+  role: UserRole;
+  tenantId: string;
+}
+
+/**
+ * Pure, fail-closed multi-tenant membership resolver (H10C / DEC-H10C-01).
+ *
+ * Rules:
+ * - Considers ONLY memberships with status === 'active'.
+ * - If requestedTenantId is provided, requires an exact active match for that tenant;
+ *   never falls back to another tenant.
+ * - If requestedTenantId is omitted:
+ *     - 1 active membership -> returns that membership.
+ *     - >1 active memberships -> FAILS CLOSED (returns null) rather than picking an
+ *       arbitrary first row or elevating across tenants.
+ * - Rejects unknown/unmapped canonical roles fail-closed.
+ */
+export function resolveAuthoritativeMembership(
+  memberships: MembershipRecord[] | null | undefined,
+  requestedTenantId?: string | null
+): ResolvedMembership | null {
+  if (!Array.isArray(memberships) || memberships.length === 0) {
+    return null;
+  }
+
+  const activeMemberships = memberships.filter(
+    (m) =>
+      m &&
+      String(m.status || '').trim().toLowerCase() === 'active' &&
+      typeof m.tenant_id === 'string' &&
+      m.tenant_id.trim().length > 0 &&
+      typeof m.role === 'string' &&
+      m.role.trim().length > 0
+  );
+
+  if (activeMemberships.length === 0) {
+    return null;
+  }
+
+  const normalizedRequested =
+    typeof requestedTenantId === 'string' && requestedTenantId.trim().length > 0
+      ? requestedTenantId.trim()
+      : null;
+
+  let selected: MembershipRecord | undefined;
+  if (normalizedRequested) {
+    selected = activeMemberships.find((m) => m.tenant_id!.trim() === normalizedRequested);
+  } else if (activeMemberships.length === 1) {
+    selected = activeMemberships[0];
+  } else {
+    // Ambiguous multi-tenant context without explicit tenant selection -> fail closed
+    return null;
+  }
+
+  if (!selected || !selected.role || !selected.tenant_id) {
+    return null;
+  }
+
+  const resolvedRole = resolveCanonicalRole(selected.role);
+  if (!resolvedRole) {
+    return null;
+  }
+
+  return {
+    role: resolvedRole,
+    tenantId: selected.tenant_id.trim(),
+  };
+}
+
 /**
  * Resolves the authoritative session, role, and tenant ID server-side.
  * Resolves from PostgreSQL tenant_memberships — never trusts client input.
- * C253 / DEF-C252-04: Resolves all active tenant memberships for the user.
- * If user belongs to multiple active tenants, prioritizes explicitly requested tenant
- * or active SUPER_ADMIN / primary membership without throwing PGRST116.
+ * C253 / DEF-C252-04 + H10C: Resolves active memberships across tenants using
+ * explicit tenant selection and fails closed on ambiguous multi-tenant context.
  */
 export async function getAuthoritativeSession(
   options: AuthoritativeSessionOptions = {}
@@ -91,23 +146,15 @@ export async function getAuthoritativeSession(
       return null;
     }
 
-    // If multiple active memberships, pick requested tenant, or active SUPER_ADMIN, or first
-    const activeMember =
-      (options.requestedTenantId && memberships.find(m => m.tenant_id === options.requestedTenantId?.trim())) ||
-      memberships.find(m => ['SUPER_ADMIN', 'SUPER ADMIN', 'ADMIN'].includes(String(m.role || '').toUpperCase())) ||
-      memberships[0];
-
-    if (!activeMember || !activeMember.role || !activeMember.tenant_id) {
+    const resolved = resolveAuthoritativeMembership(memberships, options.requestedTenantId);
+    if (!resolved) {
       return null;
     }
 
-    const resolvedRole = normalizeRole(activeMember.role);
-    const resolvedTenantId = activeMember.tenant_id;
-
     return {
       user,
-      role: resolvedRole,
-      tenantId: resolvedTenantId,
+      role: resolved.role,
+      tenantId: resolved.tenantId,
     };
   } catch (_dbErr) {
     // FAIL CLOSED on any unexpected database or network exception
@@ -126,14 +173,18 @@ export type AuthGateResult =
 
 /**
  * Server-side guard for API Route Handlers.
- * Enforces authentication, role authorization, and tenant isolation.
+ * Enforces authentication, role authorization, and strict tenant isolation.
  */
 export async function requireAuth(
-  _request?: NextRequest,
+  request?: NextRequest,
   options: AuthGateOptions = {}
 ): Promise<AuthGateResult> {
+  const headerTenantId = request?.headers?.get('x-tenant-id')?.trim() || null;
+  const effectiveRequestedTenantId =
+    (options.requestedTenantId && options.requestedTenantId.trim()) || headerTenantId || null;
+
   const session = await getAuthoritativeSession({
-    requestedTenantId: options.requestedTenantId,
+    requestedTenantId: effectiveRequestedTenantId,
   });
 
   if (!session) {
@@ -163,21 +214,18 @@ export async function requireAuth(
     }
   }
 
-  // Strict tenant boundary enforcement: reject cross-tenant tampering
-  if (options.requestedTenantId && options.requestedTenantId.trim()) {
-    const requested = options.requestedTenantId.trim();
-    if (requested !== session.tenantId && session.role !== 'Super Admin') {
-      return {
-        session: null,
-        errorResponse: NextResponse.json(
-          {
-            success: false,
-            error: 'Forbidden: Cross-tenant data access rejected.',
-          },
-          { status: 403 }
-        ),
-      };
-    }
+  // Strict tenant boundary enforcement: reject cross-tenant tampering for ALL roles (including Super Admin)
+  if (effectiveRequestedTenantId && effectiveRequestedTenantId !== session.tenantId) {
+    return {
+      session: null,
+      errorResponse: NextResponse.json(
+        {
+          success: false,
+          error: 'Forbidden: Cross-tenant data access rejected.',
+        },
+        { status: 403 }
+      ),
+    };
   }
 
   return { session, errorResponse: null };

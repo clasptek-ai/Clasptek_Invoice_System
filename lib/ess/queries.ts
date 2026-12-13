@@ -207,8 +207,9 @@ export async function acknowledgeEmployeePayslip(payslipId: string, remarks?: st
     throw new Error(`Failed to acknowledge payslip: ${updateErr?.message}`);
   }
 
-  // Immutable audit log
-  await supabase.from('finance_audit_log').insert({
+  // Immutable audit log (Prefer: return=minimal — avoids SELECT RLS on RETURNING for non-finance employees)
+  const { error: ackAuditErr } = await supabase.from('finance_audit_log').insert({
+    id: `aud_ack_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     tenant_id: tenantId,
     action: 'PAYSLIP_ACKNOWLEDGED',
     entity_type: 'payslip',
@@ -220,7 +221,10 @@ export async function acknowledgeEmployeePayslip(payslipId: string, remarks?: st
     actor_id: session.user.id,
     actor_role: session.user.role,
     source: 'EMPLOYEE_SELF_SERVICE',
-  }).select().maybeSingle();
+  });
+  if (ackAuditErr) {
+    console.warn('[acknowledgePayslip] Audit log insert warning:', ackAuditErr.message);
+  }
 
   return {
     ...updated,
@@ -286,8 +290,9 @@ export async function raiseEmployeePayrollQuery(
     throw new Error(`Failed to submit query: ${updateErr.message}`);
   }
 
-  // Audit log
-  await supabase.from('finance_audit_log').insert({
+  // Audit log (Prefer: return=minimal — avoids SELECT RLS on RETURNING for non-finance employees)
+  const { error: queryAuditErr } = await supabase.from('finance_audit_log').insert({
+    id: `aud_qry_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     tenant_id: tenantId,
     action: 'PAYSLIP_QUERY_RAISED',
     entity_type: 'payslip',
@@ -299,7 +304,10 @@ export async function raiseEmployeePayrollQuery(
     actor_id: session.user.id,
     actor_role: session.user.role,
     source: 'EMPLOYEE_SELF_SERVICE',
-  }).select().maybeSingle();
+  });
+  if (queryAuditErr) {
+    console.warn('[raisePayslipQuery] Audit log insert warning:', queryAuditErr.message);
+  }
 
   return newQuery;
 }

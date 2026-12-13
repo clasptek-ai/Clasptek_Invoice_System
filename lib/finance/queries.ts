@@ -11,6 +11,7 @@
  */
 
 import { createServerClient } from '../supabase/server';
+import { getAuthoritativeSession } from '../auth/server';
 import type {
   Invoice,
   InvoiceItem,
@@ -25,29 +26,17 @@ import type {
 } from '../../types/finance';
 import { DEFAULT_PAYMENT_ACCOUNT } from '../../types/finance';
 
-const FALLBACK_TENANT_ID = 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6';
-
 /**
- * Get tenant context safely from server
+ * Get authoritative tenant context safely from server (H10C / DEC-H10C-01).
+ * Multi-tenant safe and fail-closed: never uses .single() and never falls back
+ * to a hardcoded tenant UUID.
  */
-export async function getFinanceTenantId(): Promise<string> {
-  const supabase = await createServerClient();
-  const { data: { user } } = await supabase.auth.getUser();
-
-  if (user) {
-    const { data: membership } = await supabase
-      .from('tenant_memberships')
-      .select('tenant_id')
-      .eq('user_id', user.id)
-      .eq('status', 'active')
-      .single();
-
-    if (membership?.tenant_id) {
-      return membership.tenant_id;
-    }
+export async function getFinanceTenantId(requestedTenantId?: string | null): Promise<string> {
+  const session = await getAuthoritativeSession({ requestedTenantId });
+  if (!session?.tenantId) {
+    throw new Error('UNAUTHORIZED_TENANT_CONTEXT: Unable to resolve authoritative active tenant membership.');
   }
-
-  return FALLBACK_TENANT_ID;
+  return session.tenantId;
 }
 
 /**
