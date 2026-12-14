@@ -75,6 +75,16 @@ const repoRoot = path.resolve(__dirname, '..');
 process.env.CLASPTEK_TEST_MODE = 'true';
 process.env.NODE_ENV = 'test';
 const oauthConfig = require('../api/_lib/google-oauth-config');
+const { installOAuthTestAuthFixture } = require('./_test_helpers/oauth_test_auth_fixture');
+const c240AuthFixture = installOAuthTestAuthFixture(oauthConfig);
+const getC240AdminAuthHeader = () => ({
+  authorization: `Bearer ${c240AuthFixture.issueFixtureJwt({
+    id: 'usr_test_admin',
+    email: 'admin@clasptek.org',
+    tenantId: 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
+    role: 'SUPER_ADMIN',
+  })}`,
+});
 
 // Transpile and load TypeScript module helper
 let authMockSession = {
@@ -222,7 +232,7 @@ async function runAllC240ATests() {
     const startReq = {
       method: 'POST',
       url: '/api/auth/google/start',
-      headers: { authorization: 'Bearer test_valid_jwt' },
+      headers: getC240AdminAuthHeader(),
       body: JSON.stringify({ redirectTarget: '/meetings?tab=schedule', connectionType: 'USER_PERSONAL' })
     };
     const startRes = createMockResponse();
@@ -254,7 +264,7 @@ async function runAllC240ATests() {
     const startReq = {
       method: 'POST',
       url: '/api/auth/google/start',
-      headers: { authorization: 'Bearer test_valid_jwt' },
+      headers: getC240AdminAuthHeader(),
       body: JSON.stringify({ redirectTarget: '/meetings', connectionType: 'USER_PERSONAL' })
     };
     const startRes = createMockResponse();
@@ -543,7 +553,7 @@ async function runAllC240ATests() {
           const req = {
             method: 'POST',
             url: '/api/auth/google/start?action=start',
-            headers: { authorization: 'Bearer test_valid_jwt' },
+            headers: getC240AdminAuthHeader(),
             body: JSON.stringify({
               connectionType: 'TENANT_CENTRAL',
               redirectTarget: '/meetings?tab=schedule',
@@ -577,7 +587,7 @@ async function runAllC240ATests() {
         const req = {
           method: 'POST',
           url: '/api/auth/google/start?action=start',
-          headers: { authorization: 'Bearer test_valid_jwt' },
+          headers: getC240AdminAuthHeader(),
           body: JSON.stringify({ connectionType: 'TENANT_CENTRAL' })
         };
         const res = createMockResponse();
@@ -779,7 +789,7 @@ async function runAllC240ATests() {
         const driveReq = {
           method: 'POST',
           url: '/api/auth/google/start?action=start',
-          headers: { authorization: 'Bearer test_valid_jwt' },
+          headers: getC240AdminAuthHeader(),
           body: JSON.stringify({ connectionType: 'TENANT_CENTRAL', redirectTarget: '/meetings' })
         };
         const driveRes = createMockResponse();
@@ -792,7 +802,7 @@ async function runAllC240ATests() {
         const calReq = {
           method: 'POST',
           url: '/api/auth/google/start?action=start',
-          headers: { authorization: 'Bearer test_valid_jwt' },
+          headers: getC240AdminAuthHeader(),
           body: JSON.stringify({ connectionType: 'TENANT_CENTRAL', redirectTarget: '/meetings?tab=schedule', includeCalendar: true })
         };
         const calRes = createMockResponse();

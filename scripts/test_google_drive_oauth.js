@@ -116,6 +116,16 @@ async function runAllOAuthTests() {
   // --- SECTION 2: Redirect URI & Scope Resolution ---
   console.log('\n--- SECTION 2: Canonical Redirect URI & Scope Consistency ---');
 
+  const oauthConfigModule = require('../api/_lib/google-oauth-config');
+  const { installOAuthTestAuthFixture } = require('./_test_helpers/oauth_test_auth_fixture');
+  const authFixture = installOAuthTestAuthFixture(oauthConfigModule);
+  const adminFixtureJwt = authFixture.issueFixtureJwt({
+    id: 'usr_test_admin',
+    email: 'admin@clasptek.org',
+    tenantId: 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
+    role: 'SUPER_ADMIN',
+  });
+
   const {
     getAuthorizationUrl,
     resolveGoogleOAuthConfig,
@@ -126,7 +136,7 @@ async function runAllOAuthTests() {
     disconnectGoogleDriveConnection,
     _memoryStateStore,
     _memoryConnectionStore
-  } = require('../api/_lib/google-oauth-config');
+  } = oauthConfigModule;
 
   const callbackHandler = require('../api/auth/google/callback');
   const authHandler = require('../api/auth/google/auth');
@@ -274,7 +284,7 @@ async function runAllOAuthTests() {
   await runAsyncTest('3.2: Start endpoint generates 32-byte state and Google OAuth URL', async () => {
     const req = {
       method: 'POST',
-      headers: { authorization: 'Bearer test_valid_jwt' },
+      headers: { authorization: `Bearer ${adminFixtureJwt}` },
       body: JSON.stringify({ redirectTarget: '/#meetings' })
     };
     const res = createMockResponse();
@@ -378,7 +388,7 @@ async function runAllOAuthTests() {
   await runAsyncTest('5.1: Status endpoint reports connected state with Google email', async () => {
     const req = {
       method: 'GET',
-      headers: { authorization: 'Bearer test_valid_jwt' }
+      headers: { authorization: `Bearer ${adminFixtureJwt}` }
     };
     const res = createMockResponse();
     await statusHandler(req, res);
@@ -393,7 +403,7 @@ async function runAllOAuthTests() {
   await runAsyncTest('5.2: CRITICAL SECURITY: Status endpoint NEVER returns access_token or refresh_token', async () => {
     const req = {
       method: 'GET',
-      headers: { authorization: 'Bearer test_valid_jwt' }
+      headers: { authorization: `Bearer ${adminFixtureJwt}` }
     };
     const res = createMockResponse();
     await statusHandler(req, res);
@@ -408,7 +418,7 @@ async function runAllOAuthTests() {
   await runAsyncTest('5.3: Disconnect endpoint revokes Google Drive connection', async () => {
     const req = {
       method: 'POST',
-      headers: { authorization: 'Bearer test_valid_jwt' }
+      headers: { authorization: `Bearer ${adminFixtureJwt}` }
     };
     const res = createMockResponse();
     await disconnectHandler(req, res);
@@ -420,7 +430,7 @@ async function runAllOAuthTests() {
     // Verify status endpoint now returns connected: false
     const checkReq = {
       method: 'GET',
-      headers: { authorization: 'Bearer test_valid_jwt' }
+      headers: { authorization: `Bearer ${adminFixtureJwt}` }
     };
     const checkRes = createMockResponse();
     await statusHandler(checkReq, checkRes);

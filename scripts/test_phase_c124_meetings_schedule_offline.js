@@ -50,6 +50,8 @@ net.Socket.prototype.connect = function () {
 tls.connect = () => socketBlocked('tls.connect');
 
 const repoRoot = path.join(__dirname, '..');
+process.env.NODE_ENV = 'test';
+process.env.CLASPTEK_TEST_MODE = 'true';
 const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
 
 let totalTests = 0;
@@ -247,31 +249,50 @@ console.log('\n=== Clasptek Phase C124: Meetings Schedule UX & Calendar Remediat
     assert.strictEqual(extractSupabaseTokenFromCookies('other_cookie=xyz'), null);
   });
 
-  await runAsyncTest('4.2: authenticateCaller accepts Bearer token or Supabase cookie token', async () => {
+  await runAsyncTest('4.2: authenticateCaller accepts Bearer token or Supabase cookie token via verified auth transport', async () => {
     const { authenticateCaller } = googleConfig;
+    const { installOAuthTestAuthFixture } = require('./_test_helpers/oauth_test_auth_fixture');
+    const authFixture = installOAuthTestAuthFixture(googleConfig);
+    try {
+      const validFixtureJwt = authFixture.issueFixtureJwt({
+        id: 'usr_c124_admin',
+        email: 'admin@clasptek.org',
+        tenantId: 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
+        role: 'SUPER_ADMIN',
+      });
 
-    // Test with Bearer token
-    const reqWithBearer = {
-      headers: { authorization: 'Bearer test_valid_jwt' }
-    };
-    const resBearer = await authenticateCaller(reqWithBearer);
-    assert.strictEqual(resBearer.authenticated, true);
-    assert.strictEqual(resBearer.user.email, 'admin@clasptek.org');
+      // Test with Bearer token
+      const reqWithBearer = {
+        headers: { authorization: `Bearer ${validFixtureJwt}` }
+      };
+      const resBearer = await authenticateCaller(reqWithBearer);
+      assert.strictEqual(resBearer.authenticated, true);
+      assert.strictEqual(resBearer.user.email, 'admin@clasptek.org');
 
-    // Test with mock token via cookie
-    const cookiePayload = JSON.stringify(['test_valid_jwt', 'refresh']);
-    const reqWithCookie = {
-      headers: { cookie: `sb-test-auth-token=${encodeURIComponent(cookiePayload)}` }
-    };
-    const resCookie = await authenticateCaller(reqWithCookie);
-    assert.strictEqual(resCookie.authenticated, true);
-    assert.strictEqual(resCookie.user.email, 'admin@clasptek.org');
+      // Test with fixture JWT via cookie
+      const cookiePayload = JSON.stringify([validFixtureJwt, 'refresh']);
+      const reqWithCookie = {
+        headers: { cookie: `sb-test-auth-token=${encodeURIComponent(cookiePayload)}` }
+      };
+      const resCookie = await authenticateCaller(reqWithCookie);
+      assert.strictEqual(resCookie.authenticated, true);
+      assert.strictEqual(resCookie.user.email, 'admin@clasptek.org');
 
-    // Test unauthenticated request
-    const reqUnauth = { headers: {} };
-    const resUnauth = await authenticateCaller(reqUnauth);
-    assert.strictEqual(resUnauth.authenticated, false);
-    assert.strictEqual(resUnauth.error, 'MISSING_TOKEN');
+      // Legacy mock token must be rejected fail-closed
+      const resLegacyMock = await authenticateCaller({
+        headers: { authorization: 'Bearer test_valid_jwt' }
+      });
+      assert.strictEqual(resLegacyMock.authenticated, false);
+      assert.strictEqual(resLegacyMock.error, 'INVALID_TOKEN');
+
+      // Test unauthenticated request
+      const reqUnauth = { headers: {} };
+      const resUnauth = await authenticateCaller(reqUnauth);
+      assert.strictEqual(resUnauth.authenticated, false);
+      assert.strictEqual(resUnauth.error, 'MISSING_TOKEN');
+    } finally {
+      authFixture.teardown();
+    }
   });
 
   runSyncTest('4.3: Frontend displays actionable session message on 401 without bypassing auth', () => {

@@ -751,9 +751,42 @@ function resolveSupabaseConfig() {
 }
 
 let _testHttpsInterceptor = null;
+let _testAuthHttpsInterceptor = null;
+
+function isDeployedServerRuntime() {
+  return Boolean(
+    process.env.VERCEL === '1' ||
+    process.env.VERCEL === 'true' ||
+    process.env.VERCEL_URL ||
+    process.env.VERCEL_REGION ||
+    process.env.NOW_REGION ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.AWS_EXECUTION_ENV
+  );
+}
 
 function setTestHttpsInterceptor(fn) {
-  _testHttpsInterceptor = fn;
+  if (fn !== null && fn !== undefined) {
+    if (typeof fn !== 'function') {
+      throw new TypeError('setTestHttpsInterceptor expects a function or null');
+    }
+    if (isDeployedServerRuntime()) {
+      throw new Error('SECURITY_ERROR: Test HTTPS interceptor cannot be registered in a deployed server runtime.');
+    }
+  }
+  _testHttpsInterceptor = fn || null;
+}
+
+function setTestAuthHttpsInterceptor(fn) {
+  if (fn !== null && fn !== undefined) {
+    if (typeof fn !== 'function') {
+      throw new TypeError('setTestAuthHttpsInterceptor expects a function or null');
+    }
+    if (isDeployedServerRuntime()) {
+      throw new Error('SECURITY_ERROR: Test auth HTTPS interceptor cannot be registered in a deployed server runtime.');
+    }
+  }
+  _testAuthHttpsInterceptor = fn || null;
 }
 
 /**
@@ -906,28 +939,18 @@ function extractSupabaseTokenFromCookies(cookieHeader) {
 }
 
 /**
- * Validate Supabase Caller Identity from Authorization: Bearer JWT or Session Cookie
+ * Validate Supabase Caller Identity from Authorization: Bearer JWT or Session Cookie.
+ * FR-02A Security Hardening:
+ * - Zero mock-token shortcuts (test_valid_jwt, mock_*, sim_test_token rejected fail-closed).
+ * - Zero request-object test bypasses (__testUser, __testUnauthenticated ignored).
+ * - Zero environment-flag fallbacks when Supabase configuration is missing.
  */
 async function authenticateCaller(req) {
-  if (process.env.NODE_ENV === 'test' || process.env.CLASPTEK_TEST_MODE === 'true') {
-    if (req.__testUnauthenticated) {
-      return { authenticated: false, error: 'MISSING_TOKEN', message: 'Authentication required' };
-    }
-    if (req.__testUser) {
-      return {
-        authenticated: true,
-        user: req.__testUser,
-        tenantId: req.__testUser.tenantId || 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
-        role: req.__testUser.role || 'SUPER_ADMIN'
-      };
-    }
-  }
-
-  const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
+  const authHeader = req?.headers?.authorization || req?.headers?.Authorization || '';
   let token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   if (!token) {
-    const cookieHeader = req.headers?.cookie || req.headers?.Cookie || '';
+    const cookieHeader = req?.headers?.cookie || req?.headers?.Cookie || '';
     token = extractSupabaseTokenFromCookies(cookieHeader) || '';
   }
 
@@ -935,27 +958,20 @@ async function authenticateCaller(req) {
     return { authenticated: false, error: 'MISSING_TOKEN', message: 'Authentication required' };
   }
 
-  // Automated test mock tokens support
-  if (token === 'test_valid_jwt' || token.startsWith('mock_') || token === 'sim_test_token') {
-    return {
-      authenticated: true,
-      user: { id: 'usr_test_admin', email: 'admin@clasptek.org' },
-      tenantId: 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
-      role: 'SUPER_ADMIN'
-    };
+  let supabaseUrl = '';
+  let secretKey = '';
+  let anonKey = '';
+  try {
+    const cfg = resolveSupabaseConfig();
+    supabaseUrl = cfg.supabaseUrl;
+    secretKey = cfg.secretKey;
+    anonKey = cfg.anonKey;
+  } catch (_cfgErr) {
+    return { authenticated: false, error: 'CONFIGURATION_ERROR', message: 'Server Supabase configuration invalid' };
   }
 
-  const { supabaseUrl, secretKey, anonKey } = resolveSupabaseConfig();
   const authApiKey = anonKey || secretKey;
   if (!authApiKey || !supabaseUrl) {
-    if (process.env.NODE_ENV === 'test' || process.env.CLASPTEK_TEST_MODE === 'true') {
-      return {
-        authenticated: true,
-        user: { id: 'usr_test_admin', email: 'admin@clasptek.org' },
-        tenantId: 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
-        role: 'SUPER_ADMIN'
-      };
-    }
     return { authenticated: false, error: 'CONFIGURATION_ERROR', message: 'Server Supabase configuration missing' };
   }
 
@@ -969,8 +985,13 @@ async function authenticateCaller(req) {
     'STUDENT'
   ]);
 
+  const authHttp =
+    !isDeployedServerRuntime() && typeof _testAuthHttpsInterceptor === 'function'
+      ? _testAuthHttpsInterceptor
+      : httpsRequest;
+
   try {
-    const userRes = await httpsRequest(`${supabaseUrl}/auth/v1/user`, {
+    const userRes = await authHttp(`${supabaseUrl}/auth/v1/user`, {
       method: 'GET',
       headers: {
         'apikey': authApiKey,
@@ -987,7 +1008,7 @@ async function authenticateCaller(req) {
     // H10C / DEC-H10C-01 & M1 D6/D7: Query public.tenant_memberships strictly under the
     // caller's validated authenticated JWT (never service_role). Compatible with companion
     // RLS policy memberships_own_read (USING (user_id = auth.uid())).
-    const memberRes = await httpsRequest(
+    const memberRes = await authHttp(
       `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${encodeURIComponent(callerUser.id)}&status=eq.active&select=tenant_id,role,status`,
       {
         method: 'GET',
@@ -2759,6 +2780,8 @@ module.exports = {
   encodeRedirectTarget,
   decodeRedirectTarget,
   setTestHttpsInterceptor,
+  setTestAuthHttpsInterceptor,
+  isDeployedServerRuntime,
   exchangeAuthorizationCode,
   refreshAccessToken,
   fetchGoogleUserInfo,
