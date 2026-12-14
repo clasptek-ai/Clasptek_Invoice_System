@@ -74,24 +74,26 @@ export async function getCertificateEligibilityList(
 
     const [studentsRes, progRes, cohortsRes, sessionsRes, attendanceRes, certsRes] =
       await Promise.all([
-        supabase.from('students').select('id, name, first_name, last_name, student_number, email, metadata').in('id', studentIds),
-        supabase.from('programmes').select('id, name, code, metadata').in('id', programmeIds),
+        supabase.from('students').select('id, first_name, last_name, student_number, email, metadata').eq('tenant_id', tenantId).in('id', studentIds),
+        supabase.from('programmes').select('id, name, code, metadata').eq('tenant_id', tenantId).in('id', programmeIds),
         cohortIds.length > 0
-          ? supabase.from('cohorts').select('id, name, metadata, lead_facilitator_id').in('id', cohortIds)
-          : Promise.resolve({ data: [] }),
+          ? supabase.from('cohorts').select('id, name, cohort_code, lead_facilitator_id').eq('tenant_id', tenantId).in('id', cohortIds)
+          : Promise.resolve({ data: [], error: null }),
         cohortIds.length > 0
           ? supabase
               .from('training_sessions')
               .select('id, cohort_id, session_number, status')
+              .eq('tenant_id', tenantId)
               .in('cohort_id', cohortIds)
               .not('status', 'eq', 'CANCELLED')
-          : Promise.resolve({ data: [] }),
+          : Promise.resolve({ data: [], error: null }),
         enrolmentIds.length > 0
           ? supabase
               .from('attendance')
               .select('id, session_id, enrolment_id, attendance_status')
+              .eq('tenant_id', tenantId)
               .in('enrolment_id', enrolmentIds)
-          : Promise.resolve({ data: [] }),
+          : Promise.resolve({ data: [], error: null }),
         enrolmentIds.length > 0
           ? supabase
               .from('certificates')
@@ -99,8 +101,25 @@ export async function getCertificateEligibilityList(
               .eq('tenant_id', tenantId)
               .eq('status', 'ISSUED')
               .in('enrolment_id', enrolmentIds)
-          : Promise.resolve({ data: [] }),
+          : Promise.resolve({ data: [], error: null }),
       ]);
+
+    const relErr =
+      studentsRes.error?.message ||
+      progRes.error?.message ||
+      cohortsRes.error?.message ||
+      sessionsRes.error?.message ||
+      attendanceRes.error?.message ||
+      certsRes.error?.message ||
+      null;
+    if (relErr) {
+      console.error('[getCertificateEligibilityList] Relational query error:', relErr);
+      return {
+        data: [],
+        kpis: { totalCandidates: 0, attendanceEligible: 0, verifiedCompletions: 0, belowThreshold: 0 },
+        error: relErr,
+      };
+    }
 
     const studentMap = new Map((studentsRes.data || []).map((s) => [s.id, s]));
     const progMap = new Map((progRes.data || []).map((p) => [p.id, p]));
@@ -147,7 +166,6 @@ export async function getCertificateEligibilityList(
       const authoritativeName = formatRecipientName(student?.last_name, student?.first_name, sMiddle);
       const studentName =
         authoritativeName ||
-        student?.name ||
         en.student_name ||
         'Student';
       const studentNumber = student?.student_number || en.student_number || '';
@@ -158,8 +176,7 @@ export async function getCertificateEligibilityList(
       const progCode = prog?.code || 'CLP';
 
       const cohort = cohortMap.get(en.cohort_id);
-      const meta = (cohort?.metadata as Record<string, unknown>) || {};
-      const cohortCode = (meta.cohort_code as string) || (meta.cohortCode as string) || en.cohort || 'Cohort';
+      const cohortCode = (cohort?.cohort_code as string) || en.cohort || en.cohort_id || 'Cohort';
       const cohortName = cohort?.name || en.cohort || 'Cohort';
 
       // Delivered sessions for this cohort

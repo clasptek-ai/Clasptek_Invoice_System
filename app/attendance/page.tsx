@@ -45,22 +45,48 @@ export default async function AttendancePage({ searchParams }: PageProps) {
 
   // Fetch sessions, enrolments, and attendance for selected cohort
   const [sessionsRes, enrolmentsRes, attendanceRes] = await Promise.all([
-    selectedCohortId ? getTrainingSessions(selectedCohortId) : Promise.resolve({ data: [] }),
-    selectedCohortId ? getCohortEnrolmentsWithStudents(selectedCohortId) : Promise.resolve({ data: [] }),
-    selectedCohortId ? getAttendance(undefined, selectedCohortId) : Promise.resolve({ data: [] }),
+    selectedCohortId ? getTrainingSessions(selectedCohortId) : Promise.resolve({ data: [], error: null }),
+    selectedCohortId ? getCohortEnrolmentsWithStudents(selectedCohortId) : Promise.resolve({ data: [], error: null }),
+    selectedCohortId ? getAttendance(undefined, selectedCohortId) : Promise.resolve({ data: [], error: null }),
   ]);
+
+  const loadError =
+    cohortsRes.error ||
+    sessionsRes.error ||
+    enrolmentsRes.error ||
+    attendanceRes.error ||
+    null;
 
   const sessions = sessionsRes.data || [];
   const selectedSessionId = params.sessionId || (sessions.length > 0 ? sessions[0].id : '');
 
   return (
-    <AttendancePageClient
-      cohorts={cohorts}
-      selectedCohortId={selectedCohortId}
-      sessions={sessions}
-      selectedSessionId={selectedSessionId}
-      enrolments={enrolmentsRes.data || []}
-      allAttendance={attendanceRes.data || []}
-    />
+    <>
+      {loadError && (
+        <div
+          role="alert"
+          style={{
+            margin: '16px 28px 0',
+            padding: '12px 16px',
+            borderRadius: 6,
+            fontSize: 13,
+            fontWeight: 600,
+            background: '#FEF2F2',
+            border: '1px solid #FECACA',
+            color: '#991B1B',
+          }}
+        >
+          Database Error Loading Attendance Workspace: {loadError}
+        </div>
+      )}
+      <AttendancePageClient
+        cohorts={cohorts}
+        selectedCohortId={selectedCohortId}
+        sessions={sessions}
+        selectedSessionId={selectedSessionId}
+        enrolments={enrolmentsRes.data || []}
+        allAttendance={attendanceRes.data || []}
+      />
+    </>
   );
 }

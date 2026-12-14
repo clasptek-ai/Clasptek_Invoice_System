@@ -72,13 +72,22 @@ export async function GET() {
       });
     }
 
-    // 3. If Facilitator: fetch training delivery modules
+    // 3. If Facilitator (or admin viewing facilitator overview): fetch training delivery modules
     const [sessions, cohortsRes, meetingsRes, reportsRes] = await Promise.all([
-      getEmployeeSessions().catch(() => []),
-      getTrainingCohorts().catch(() => ({ data: [], error: null })),
-      getMeetings({ subTab: 'all' }).catch(() => ({ data: [], error: null })),
-      getFacilitatorReports().catch(() => ({ data: [], error: null })),
+      getEmployeeSessions(),
+      getTrainingCohorts(),
+      getMeetings({ subTab: 'all' }),
+      getFacilitatorReports(),
     ]);
+
+    if (cohortsRes.error || meetingsRes.error || reportsRes.error) {
+      const loadErr = cohortsRes.error || meetingsRes.error || reportsRes.error;
+      console.error('[GET /api/facilitator/overview] query error:', loadErr);
+      return NextResponse.json(
+        { error: 'Unable to load facilitator workspace metrics from database.' },
+        { status: 500 }
+      );
+    }
 
     const todayStr = new Date().toISOString().slice(0, 10);
     const todaySessions = sessions.filter((s) => s.sessionDate === todayStr);

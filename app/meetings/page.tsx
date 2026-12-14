@@ -44,17 +44,27 @@ export default async function MeetingsPage({ searchParams }: PageProps) {
     getMeetings({ subTab, search: searchQuery }),
     getGoogleDriveStatus(session.tenantId),
     getTrainingCohorts(),
-    supabase.from('personnel').select('id, name, first_name, last_name, role'),
-    supabase.from('programmes').select('id, name'),
+    supabase
+      .from('personnel')
+      .select('id, full_name, first_name, last_name, employee_type')
+      .eq('tenant_id', session.tenantId),
+    supabase.from('programmes').select('id, name').eq('tenant_id', session.tenantId),
   ]);
+
+  const loadError =
+    cohortsRes.error ||
+    meetingsRes.error ||
+    personnelRes.error?.message ||
+    progRes.error?.message ||
+    null;
 
   const meetings = meetingsRes.data || [];
   const cohorts = cohortsRes.data || [];
   const personnel = (personnelRes.data || []).map(
-    (p: { id: string; name?: string; first_name?: string; last_name?: string; role?: string }) => ({
+    (p: { id: string; full_name?: string; first_name?: string; last_name?: string; employee_type?: string }) => ({
       id: p.id,
-      name: p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
-      role: p.role || 'Facilitator',
+      name: p.full_name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
+      role: p.employee_type === 'facilitator' ? 'Facilitator' : 'Staff',
     })
   );
   const programmes = progRes.data || [];
@@ -66,20 +76,39 @@ export default async function MeetingsPage({ searchParams }: PageProps) {
     'User';
 
   return (
-    <MeetingsPageClient
-      initialMeetings={meetings}
-      initialDriveStatus={driveStatus}
-      cohorts={cohorts}
-      personnel={personnel}
-      programmes={programmes}
-      currentSubTab={subTab}
-      currentSearch={searchQuery}
-      currentUser={{
-        id: session.user.id,
-        email: session.user.email || '',
-        name: userName,
-        role: session.role,
-      }}
-    />
+    <>
+      {loadError && (
+        <div
+          role="alert"
+          style={{
+            margin: '16px 28px 0',
+            padding: '12px 16px',
+            borderRadius: 6,
+            fontSize: 13,
+            fontWeight: 600,
+            background: '#FEF2F2',
+            border: '1px solid #FECACA',
+            color: '#991B1B',
+          }}
+        >
+          Database Error Loading Meetings Workspace: {loadError}
+        </div>
+      )}
+      <MeetingsPageClient
+        initialMeetings={meetings}
+        initialDriveStatus={driveStatus}
+        cohorts={cohorts}
+        personnel={personnel}
+        programmes={programmes}
+        currentSubTab={subTab}
+        currentSearch={searchQuery}
+        currentUser={{
+          id: session.user.id,
+          email: session.user.email || '',
+          name: userName,
+          role: session.role,
+        }}
+      />
+    </>
   );
 }

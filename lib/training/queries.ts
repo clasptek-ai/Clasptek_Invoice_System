@@ -37,17 +37,18 @@ export async function getTrainingCohorts(): Promise<{
 }> {
   try {
     const session = await getAuthoritativeSession().catch(() => null);
-    const supabase = await createServerClient();
-    let query = supabase
-      .from('cohorts')
-      .select('id, name, status, programme_id, lead_facilitator_id, metadata, start_date, cohort_code, created_at')
-      .order('start_date', { ascending: false })
-      .order('cohort_code', { ascending: false })
-      .order('id', { ascending: false });
-
     if (!session || !FACILITATOR_REPORTS_ALLOWED_ROLES.includes(session.role)) {
       return { data: [], error: null };
     }
+
+    const supabase = await createServerClient();
+    let query = supabase
+      .from('cohorts')
+      .select('id, name, status, programme_id, lead_facilitator_id, start_date, cohort_code, created_at')
+      .eq('tenant_id', session.tenantId)
+      .order('start_date', { ascending: false })
+      .order('cohort_code', { ascending: false })
+      .order('id', { ascending: false });
 
     if (session.role === 'Facilitator') {
       const personnelRes = await getAuthoritativePersonnel().catch(() => null);
@@ -56,10 +57,15 @@ export async function getTrainingCohorts(): Promise<{
         return { data: [], error: null };
       }
       // Include cohorts where facilitator is lead OR assigned via training_sessions.facilitator_id
-      const { data: assignedSessions } = await supabase
+      const { data: assignedSessions, error: sessErr } = await supabase
         .from('training_sessions')
         .select('cohort_id')
+        .eq('tenant_id', session.tenantId)
         .eq('facilitator_id', persId);
+      if (sessErr) {
+        console.error('[getTrainingCohorts] assigned sessions error:', sessErr.message);
+        return { data: [], error: sessErr.message };
+      }
       const sessionCohortIds = Array.from(
         new Set((assignedSessions || []).map((s) => s.cohort_id).filter(Boolean))
       );
@@ -81,23 +87,28 @@ export async function getTrainingCohorts(): Promise<{
       return { data: [], error: null };
     }
 
-    // Fetch programmes and personnel in parallel
+    // Fetch programmes and personnel in parallel (tenant-scoped, schema-aligned)
     const [progRes, persRes] = await Promise.all([
-      supabase.from('programmes').select('id, name'),
-      supabase.from('personnel').select('id, name, first_name, last_name'),
+      supabase.from('programmes').select('id, name').eq('tenant_id', session.tenantId),
+      supabase.from('personnel').select('id, full_name, first_name, last_name').eq('tenant_id', session.tenantId),
     ]);
+
+    if (progRes.error || persRes.error) {
+      const auxErr = progRes.error?.message || persRes.error?.message || 'Failed to load cohort lookup relations';
+      console.error('[getTrainingCohorts] relational lookup error:', auxErr);
+      return { data: [], error: auxErr };
+    }
 
     const progMap = new Map((progRes.data || []).map((p) => [p.id, p.name]));
     const persMap = new Map(
       (persRes.data || []).map((p) => [
         p.id,
-        p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
+        p.full_name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
       ])
     );
 
     const formatted = cohorts.map((c) => {
-      const meta = (c.metadata as Record<string, unknown>) || {};
-      const cohortCode = (meta.cohort_code as string) || (meta.cohortCode as string) || c.id;
+      const cohortCode = (c.cohort_code as string) || c.id;
       return {
         id: c.id,
         cohortCode,
@@ -187,15 +198,23 @@ export async function getTrainingSessions(cohortId?: string): Promise<{
     const facIds = Array.from(new Set((data || []).map((s) => s.facilitator_id).filter(Boolean)));
     let facMap = new Map<string, string>();
     if (facIds.length > 0) {
-      const { data: personnel } = await supabase
+      let persQuery = supabase
         .from('personnel')
-        .select('id, name, first_name, last_name')
+        .select('id, full_name, first_name, last_name')
         .in('id', facIds);
+      if (session?.tenantId) {
+        persQuery = persQuery.eq('tenant_id', session.tenantId);
+      }
+      const { data: personnel, error: persErr } = await persQuery;
+      if (persErr) {
+        console.error('[getTrainingSessions] personnel lookup error:', persErr.message);
+        return { data: [], error: persErr.message };
+      }
       if (personnel) {
         facMap = new Map(
           personnel.map((p) => [
             p.id,
-            p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
+            p.full_name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
           ])
         );
       }
@@ -267,7 +286,8 @@ export async function getCohortEnrolmentsWithStudents(cohortId: string): Promise
 
     const { data: enrolments, error: eErr } = await supabase
       .from('enrolments')
-      .select('id, enrolment_number, student_id, status, student_name, student_email')
+      .select('id, enrolment_number, student_id, status')
+      .eq('tenant_id', session.tenantId)
       .eq('cohort_id', cohortId)
       .not('status', 'in', '("CANCELLED","WITHDRAWN")');
 
@@ -284,10 +304,15 @@ export async function getCohortEnrolmentsWithStudents(cohortId: string): Promise
     let studentMap = new Map<string, { studentNumber: string; name: string; email?: string }>();
 
     if (studentIds.length > 0) {
-      const { data: students } = await supabase
+      const { data: students, error: sErr } = await supabase
         .from('students')
         .select('id, student_number, first_name, last_name, email')
+        .eq('tenant_id', session.tenantId)
         .in('id', studentIds);
+      if (sErr) {
+        console.error('[getCohortEnrolmentsWithStudents] students lookup error:', sErr.message);
+        return { data: [], error: sErr.message };
+      }
       if (students) {
         studentMap = new Map(
           students.map((s) => [
@@ -309,8 +334,8 @@ export async function getCohortEnrolmentsWithStudents(cohortId: string): Promise
         enrolmentNumber: e.enrolment_number || e.id,
         studentId: e.student_id || e.id,
         studentNumber: s?.studentNumber || e.student_id || 'STU',
-        studentName: s?.name || e.student_name || 'Enrolled Student',
-        studentEmail: s?.email || e.student_email || '',
+        studentName: s?.name || 'Enrolled Student',
+        studentEmail: s?.email || '',
         status: e.status,
       };
     });
@@ -862,6 +887,7 @@ export async function saveTrainingSession(data: {
           updated_at: now,
         })
         .eq('id', data.id)
+        .eq('tenant_id', session.tenantId)
         .select()
         .single();
 
@@ -992,24 +1018,33 @@ export async function getFacilitatorReports(filters?: {
       return { data: [], error: null };
     }
 
-    // Fetch cohort, programme, and facilitator details for reports
+    // Fetch cohort, programme, and facilitator details for reports (tenant-scoped, schema-aligned)
     const [cohortsRes, personnelRes, progRes] = await Promise.all([
-      supabase.from('cohorts').select('id, name, programme_id, metadata'),
-      supabase.from('personnel').select('id, name, first_name, last_name'),
-      supabase.from('programmes').select('id, name'),
+      supabase.from('cohorts').select('id, name, programme_id, cohort_code').eq('tenant_id', session.tenantId),
+      supabase.from('personnel').select('id, full_name, first_name, last_name').eq('tenant_id', session.tenantId),
+      supabase.from('programmes').select('id, name').eq('tenant_id', session.tenantId),
     ]);
+
+    if (cohortsRes.error || personnelRes.error || progRes.error) {
+      const auxErr =
+        cohortsRes.error?.message ||
+        personnelRes.error?.message ||
+        progRes.error?.message ||
+        'Failed to load report relational metadata';
+      console.error('[getFacilitatorReports] relational lookup error:', auxErr);
+      return { data: [], error: auxErr };
+    }
 
     const progMap = new Map((progRes.data || []).map((p) => [p.id, p.name]));
     const persMap = new Map(
       (personnelRes.data || []).map((p) => [
         p.id,
-        p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
+        p.full_name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
       ])
     );
     const cohortMap = new Map(
       (cohortsRes.data || []).map((c) => {
-        const meta = (c.metadata as Record<string, unknown>) || {};
-        const code = (meta.cohort_code as string) || (meta.cohortCode as string) || c.id;
+        const code = (c.cohort_code as string) || c.id;
         const pName = c.programme_id ? progMap.get(c.programme_id) || '' : '';
         return [c.id, { name: c.name, code, programmeName: pName }];
       })
@@ -1096,11 +1131,12 @@ export async function saveFacilitatorReport(data: {
       };
     }
 
-    // Verify cohort exists
+    // Verify cohort exists within caller's authoritative tenant
     const { data: cohort, error: cErr } = await supabase
       .from('cohorts')
       .select('id, tenant_id, lead_facilitator_id')
       .eq('id', data.cohortId)
+      .eq('tenant_id', session.tenantId)
       .single();
 
     if (cErr || !cohort) {
@@ -1159,6 +1195,7 @@ export async function saveFacilitatorReport(data: {
           updated_at: now,
         })
         .eq('id', data.id)
+        .eq('tenant_id', session.tenantId)
         .select()
         .single();
 
@@ -1204,7 +1241,7 @@ export async function saveFacilitatorReport(data: {
         attendance_observations: data.attendanceObservations || '',
         student_participation_notes: data.studentParticipationNotes || '',
         issues_encountered: data.issuesEncountered || '',
-        followUpRecommendations: data.followUpRecommendations || '',
+        follow_up_recommendations: data.followUpRecommendations || '',
         status,
         metadata: {},
         created_at: now,

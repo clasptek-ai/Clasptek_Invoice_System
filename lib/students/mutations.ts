@@ -11,12 +11,45 @@
  */
 
 import { SupabaseClient } from '@supabase/supabase-js';
+import { fetchAllRows } from '@/lib/supabase/fetch-all';
 import type {
   Student,
   StudentStatus,
   StudentAuditTrailEntry,
 } from '@/types/students';
 import { matchStudent, normalizeEmail, normalizePhone, CandidateIdentity } from './deduplication';
+
+async function scanAllSequenceRows<T>(
+  buildBaseQuery: () => unknown
+): Promise<{ data: T[]; error: { message: string } | null }> {
+  const res = await fetchAllRows<T>(
+    (from, to) => {
+      const q = buildBaseQuery() as {
+        range?: (f: number, t: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>;
+      } & PromiseLike<{ data: T[] | null; error: { message: string } | null }>;
+      return typeof q.range === 'function' ? q.range(from, to) : q;
+    },
+    { pageSize: 1000, maxRows: 100000 }
+  );
+  if (res.error) {
+    return { data: [], error: res.error };
+  }
+  if (res.truncated) {
+    return {
+      data: [],
+      error: {
+        message:
+          'SEQUENCE_SCAN_LIMIT_EXCEEDED: Tenant record volume exceeded paginated sequence scan bound (100,000 rows).',
+      },
+    };
+  }
+  return { data: res.data, error: null };
+}
+
+function sleepJitter(attempt: number): Promise<void> {
+  const delayMs = 15 + attempt * 20;
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
 
 export interface MutationActor {
   id: string;
@@ -51,155 +84,141 @@ export async function generateNextStudentNumber(
   const yy = String(regDate.getFullYear()).slice(-2);
   const mm = String(regDate.getMonth() + 1).padStart(2, '0');
 
-  // 2. Determine max existing sequence across all existing formats in DB
-  let maxSeqFromDb = 0;
-  try {
-    const { data: existingRows } = await supabase
+  // 2. Determine max existing sequence across all existing formats in DB (paginated past PostgREST 1,000-row cap)
+  const { data: existingRows, error: scanErr } = await scanAllSequenceRows<{ student_number?: string | null }>(() =>
+    supabase
       .from('students')
       .select('student_number')
-      .eq('tenant_id', tenantId);
+      .eq('tenant_id', tenantId)
+  );
 
-    if (existingRows) {
-      for (const row of existingRows) {
-        const num = row.student_number || '';
-        // Match CLASP-YYMM-XXXXX, CLASP-YYMM-XXXX, CLASPYYMMXXXXX, STU-YYYY-XXXX
-        const claspDashMatch = num.match(/^CLASP-\d{4}-(\d+)$/i);
-        const claspDirectMatch = num.match(/^CLASP\d{4}(\d+)$/i);
-        const stuMatch = num.match(/^STU-\d{4}-(\d+)$/i);
+  if (scanErr) {
+    throw new Error(`Failed to query existing student numbers: ${scanErr.message}`);
+  }
 
-        const seqStr = claspDashMatch?.[1] || claspDirectMatch?.[1] || stuMatch?.[1];
-        if (seqStr) {
-          const parsedSeq = parseInt(seqStr, 10);
-          if (!isNaN(parsedSeq) && parsedSeq > maxSeqFromDb) {
-            maxSeqFromDb = parsedSeq;
-          }
+  let maxSeqFromDb = 0;
+  if (existingRows) {
+    for (const row of existingRows) {
+      const num = row.student_number || '';
+      // Match CLASP-YYMM-XXXXX, CLASP-YYMM-XXXX, CLASPYYMMXXXXX, STU-YYYY-XXXX
+      const claspDashMatch = num.match(/^CLASP-\d{4}-(\d+)$/i);
+      const claspDirectMatch = num.match(/^CLASP\d{4}(\d+)$/i);
+      const stuMatch = num.match(/^STU-\d{4}-(\d+)$/i);
+
+      const seqStr = claspDashMatch?.[1] || claspDirectMatch?.[1] || stuMatch?.[1];
+      if (seqStr) {
+        const parsedSeq = parseInt(seqStr, 10);
+        if (!isNaN(parsedSeq) && parsedSeq > maxSeqFromDb) {
+          maxSeqFromDb = parsedSeq;
         }
       }
     }
-  } catch (err) {
-    console.warn('[generateNextStudentNumber] DB sequence scan fallback:', err);
   }
 
-  // 3. Coordinate with crm_intake_counters for concurrency-safe continuous sequence
+  // 3. Continuous ascending 5-digit sequence (production baseline width: 00001+)
+  // Note: crm_intake_counters tracks intake application_seq only (no student_seq/enrolment_seq columns).
   let nextSeq = maxSeqFromDb + 1;
-  let counterRowId: string | null = null;
-
-  try {
-    const { data: counterRow } = await supabase
-      .from('crm_intake_counters')
-      .select('*')
-      .eq('tenant_id', tenantId)
-      .limit(1)
-      .maybeSingle();
-
-    if (counterRow) {
-      counterRowId = counterRow.id;
-      nextSeq = Math.max(counterRow.student_seq || 0, maxSeqFromDb) + 1;
-      await supabase
-        .from('crm_intake_counters')
-        .update({ student_seq: nextSeq, updated_at: new Date().toISOString() })
-        .eq('id', counterRow.id);
-    } else {
-      const newCounterId = crypto.randomUUID();
-      await supabase
-        .from('crm_intake_counters')
-        .insert({
-          id: newCounterId,
-          tenant_id: tenantId,
-          student_seq: nextSeq,
-          application_seq: 100,
-          enrolment_seq: 1000,
-          updated_at: new Date().toISOString(),
-        });
-      counterRowId = newCounterId;
-    }
-  } catch (err) {
-    console.warn('[generateNextStudentNumber] Counter update warning:', err);
-  }
-
-  // 4. Established numeric width: 5 digits (from production data inspection: 00001 - 00248)
   const establishedWidth = 5;
   let studentNumber = `CLASP${yy}${mm}${String(nextSeq).padStart(establishedWidth, '0')}`;
 
-  // 5. Concurrency safety: check for duplicate and advance sequence if collision detected
+  // 4. Concurrency pre-check: probe for duplicate and advance sequence if collision detected
   let isUnique = false;
   let attempts = 0;
   while (!isUnique && attempts < 50) {
     attempts++;
-    const { data: collision } = await supabase
+    const { data: collision, error: collErr } = await supabase
       .from('students')
       .select('id')
       .eq('tenant_id', tenantId)
       .eq('student_number', studentNumber)
       .maybeSingle();
 
+    if (collErr) {
+      throw new Error(`Failed to verify student number uniqueness: ${collErr.message}`);
+    }
+
     if (!collision) {
       isUnique = true;
     } else {
       nextSeq++;
       studentNumber = `CLASP${yy}${mm}${String(nextSeq).padStart(establishedWidth, '0')}`;
-      if (counterRowId) {
-        await supabase
-          .from('crm_intake_counters')
-          .update({ student_seq: nextSeq, updated_at: new Date().toISOString() })
-          .eq('id', counterRowId);
-      }
     }
+  }
+
+  if (!isUnique) {
+    throw new Error(
+      'SEQUENCE_ALLOCATION_EXHAUSTED: Unable to allocate a unique student number after 50 uniqueness probes.'
+    );
   }
 
   return studentNumber;
 }
 
 /**
- * Generate sequential enrolment number (ENR-YYYY-XXXX) using crm_intake_counters
- * or fallback to max existing enrolment number.
+ * Generate sequential enrolment number (ENR-YYYY-XXXX, starting at 1001 per year)
+ * directly from authoritative public.enrolments records for the tenant (paginated past PostgREST 1,000-row cap).
  */
 export async function generateNextEnrolmentNumber(
   supabase: SupabaseClient,
   tenantId: string
 ): Promise<string> {
   const currentYear = new Date().getFullYear();
+  const yearPattern = new RegExp(`^ENR-${currentYear}-(\\d+)$`, 'i');
 
-  try {
-    const { data: counterRow } = await supabase
-      .from('crm_intake_counters')
-      .select('*')
+  const { data: existingEnrolments, error: scanErr } = await scanAllSequenceRows<{ enrolment_number?: string | null }>(
+    () =>
+      supabase
+        .from('enrolments')
+        .select('enrolment_number')
+        .eq('tenant_id', tenantId)
+        .ilike('enrolment_number', `ENR-${currentYear}-%`)
+  );
+
+  if (scanErr) {
+    throw new Error(`Failed to query existing enrolment numbers: ${scanErr.message}`);
+  }
+
+  let maxSeq = 1000;
+  if (existingEnrolments && existingEnrolments.length > 0) {
+    for (const row of existingEnrolments) {
+      const rawNo = row.enrolment_number || '';
+      const match = rawNo.match(yearPattern);
+      if (match && match[1]) {
+        const parsed = parseInt(match[1], 10);
+        if (!isNaN(parsed) && parsed > maxSeq) {
+          maxSeq = parsed;
+        }
+      }
+    }
+  }
+
+  let seq = maxSeq + 1;
+  let candidate = `ENR-${currentYear}-${String(seq).padStart(4, '0')}`;
+  let attempts = 0;
+  while (attempts < 50) {
+    attempts++;
+    const { data: collision, error: collErr } = await supabase
+      .from('enrolments')
+      .select('id')
       .eq('tenant_id', tenantId)
-      .limit(1)
-      .single();
+      .eq('enrolment_number', candidate)
+      .maybeSingle();
 
-    if (counterRow) {
-      const nextSeq = (counterRow.enrolment_seq || 1000) + 1;
-      await supabase
-        .from('crm_intake_counters')
-        .update({ enrolment_seq: nextSeq, updated_at: new Date().toISOString() })
-        .eq('id', counterRow.id);
-
-      return `ENR-${currentYear}-${String(nextSeq).padStart(4, '0')}`;
+    if (collErr) {
+      throw new Error(`Failed to verify enrolment number uniqueness: ${collErr.message}`);
     }
-  } catch (err) {
-    console.warn('[generateNextEnrolmentNumber] Counter query fallback:', err);
+
+    if (!collision) {
+      return candidate;
+    }
+
+    seq++;
+    candidate = `ENR-${currentYear}-${String(seq).padStart(4, '0')}`;
   }
 
-  // Fallback: Query highest existing enrolment number for current year
-  const { data: latestEnrolments } = await supabase
-    .from('enrolments')
-    .select('enrolment_number')
-    .eq('tenant_id', tenantId)
-    .ilike('enrolment_number', `ENR-${currentYear}-%`)
-    .order('enrolment_number', { ascending: false })
-    .limit(1);
-
-  let seq = 1000;
-  if (latestEnrolments && latestEnrolments.length > 0 && latestEnrolments[0].enrolment_number) {
-    const parts = latestEnrolments[0].enrolment_number.split('-');
-    if (parts.length === 3) {
-      const parsed = parseInt(parts[2], 10);
-      if (!isNaN(parsed)) seq = parsed + 1;
-    }
-  }
-
-  return `ENR-${currentYear}-${String(seq).padStart(4, '0')}`;
+  throw new Error(
+    'SEQUENCE_ALLOCATION_EXHAUSTED: Unable to allocate a unique enrolment number after 50 uniqueness probes.'
+  );
 }
 
 export interface RegisterStudentParams {
@@ -350,32 +369,78 @@ export async function registerStudentFromEnquiry(
     console.warn('[registerStudentFromEnquiry] Customer linking notice:', custEx);
   }
 
-  const newStudentPayload = {
-    id: internalId,
-    tenant_id: tenantId,
-    customer_id: resolvedCustomerId,
-    student_number: studentNumber,
-    first_name: candidateData.firstName.trim(),
-    last_name: candidateData.lastName.trim(),
-    email: cleanEmail,
-    phone: cleanPhone,
-    gender: candidateData.gender || null,
-    address: candidateData.address || null,
-    emergency_contact_name: candidateData.emergencyContactName || null,
-    emergency_contact_phone: candidateData.emergencyContactPhone || null,
-    status: 'ACTIVE' as StudentStatus,
-    metadata,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  };
+  let currentStudentNumber = studentNumber;
+  let insertedStudent: Student | null = null;
+  let insertErr: { code?: string; message?: string } | null = null;
 
-  const { data: insertedStudent, error: insertErr } = await supabase
-    .from('students')
-    .insert(newStudentPayload)
-    .select('*')
-    .single();
+  for (let insertAttempt = 0; insertAttempt < 5; insertAttempt++) {
+    initialAudit.new_value = { student_number: currentStudentNumber, status: 'ACTIVE' };
+    const newStudentPayload = {
+      id: internalId,
+      tenant_id: tenantId,
+      customer_id: resolvedCustomerId,
+      student_number: currentStudentNumber,
+      first_name: candidateData.firstName.trim(),
+      last_name: candidateData.lastName.trim(),
+      email: cleanEmail,
+      phone: cleanPhone,
+      gender: candidateData.gender || null,
+      address: candidateData.address || null,
+      emergency_contact_name: candidateData.emergencyContactName || null,
+      emergency_contact_phone: candidateData.emergencyContactPhone || null,
+      status: 'ACTIVE' as StudentStatus,
+      metadata,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const res = await supabase
+      .from('students')
+      .insert(newStudentPayload)
+      .select('*')
+      .single();
+
+    if (!res.error && res.data) {
+      insertedStudent = res.data as Student;
+      insertErr = null;
+      break;
+    }
+
+    insertErr = res.error;
+    const errText = `${res.error?.message || ''} ${(res.error as { details?: string })?.details || ''}`;
+    if (res.error?.code === '23505' && /students_tenant_id_email_key/i.test(errText)) {
+      insertErr = {
+        code: '23505',
+        message: `A student with email '${cleanEmail}' is already registered in this organization.`,
+      };
+      break;
+    }
+    const isStudentNumberConflict =
+      res.error?.code === '23505' &&
+      /student_number|students_tenant_id_student_number_key/i.test(errText);
+    if (!isStudentNumberConflict) {
+      break;
+    }
+    if (insertAttempt === 4) {
+      insertErr = {
+        code: '23505',
+        message:
+          'SEQUENCE_CONTENTION_EXCEEDED: Unable to allocate unique student number under concurrent write load after 5 attempts. Please retry.',
+      };
+      break;
+    }
+    await sleepJitter(insertAttempt);
+    currentStudentNumber = await generateNextStudentNumber(
+      supabase,
+      tenantId,
+      typeof regDate === 'string' ? regDate : undefined
+    );
+  }
 
   if (insertErr || !insertedStudent) {
+    if (resolvedCustomerId && resolvedCustomerId === `cust_${internalId}`) {
+      await supabase.from('customers').delete().eq('id', resolvedCustomerId).eq('tenant_id', tenantId);
+    }
     return {
       success: false,
       error: insertErr?.message || 'Failed to insert Student record into database.',
@@ -416,7 +481,7 @@ export async function registerStudentFromEnquiry(
         customer_id: customerRow.id,
         enquiry_id: enquiryId || null,
         event_type: 'STUDENT_REGISTERED',
-        title: `Student Registered (${studentNumber})`,
+        title: `Student Registered (${currentStudentNumber})`,
         description: `Prospect successfully registered as active Student (${candidateData.firstName} ${candidateData.lastName}). Enrolments: 0.`,
         contact_method: 'REGISTRATION',
         outcome: 'REGISTERED',
@@ -870,38 +935,83 @@ export async function createStudentEnrolment(
       ? Math.max(0, Number(agreedTuitionFee))
       : Number(programme.tuition_fee || 0);
 
-  // 6. Generate canonical enrolment identifier: ENR-YYYY-XXXX (atomic, no Math.random)
-  const enrolmentNumber = await generateNextEnrolmentNumber(supabase, tenantId);
+  // 6. Generate canonical enrolment identifier: ENR-YYYY-XXXX (atomic retry on 23505 sequence collision)
   const internalId = `enr_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const enrolmentDate = startDate || cohort.start_date || new Date().toISOString().split('T')[0];
 
-  // 7. Insert enrolment record
-  // Preserves existing foreign key relationships: student_id -> students, customer_id -> customers
-  const enrolmentPayload = {
-    id: internalId,
-    tenant_id: tenantId,
-    student_id: student.id,
-    customer_id: student.customer_id || null,
-    programme_id: programme.id,
-    cohort_id: cohort.id,
-    enrolment_number: enrolmentNumber,
-    enrolment_date: enrolmentDate,
-    student_name: `${student.first_name || ''} ${student.last_name || ''}`.trim(),
-    student_email: student.email || null,
-    student_phone: student.phone || null,
-    agreed_tuition_fee: resolvedFee,
-    status: 'ACTIVE',
-    completion_status: 'NOT_ELIGIBLE',
-    certificate_issued: false,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  };
+  let enrolmentNumber = '';
+  let insertedEnrolment: Record<string, unknown> | null = null;
+  let insertErr: { code?: string; message?: string; details?: string } | null = null;
 
-  const { data: insertedEnrolment, error: insertErr } = await supabase
-    .from('enrolments')
-    .insert(enrolmentPayload)
-    .select('*')
-    .single();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      enrolmentNumber = await generateNextEnrolmentNumber(supabase, tenantId);
+    } catch (seqErr) {
+      return {
+        success: false,
+        error: seqErr instanceof Error ? seqErr.message : 'Failed to generate enrolment number.',
+      };
+    }
+
+    // 7. Insert enrolment record (strictly aligned with authoritative public.enrolments schema)
+    const enrolmentPayload = {
+      id: internalId,
+      tenant_id: tenantId,
+      student_id: student.id,
+      customer_id: student.customer_id || null,
+      programme_id: programme.id,
+      cohort_id: cohort.id,
+      enrolment_number: enrolmentNumber,
+      enrolment_date: enrolmentDate,
+      agreed_tuition_fee: resolvedFee,
+      discount_amount: 0,
+      discount_pct: 0,
+      status: 'ACTIVE',
+      completion_status: 'NOT_ELIGIBLE',
+      certificate_issued: false,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const res = await supabase
+      .from('enrolments')
+      .insert(enrolmentPayload)
+      .select('*')
+      .single();
+
+    if (!res.error && res.data) {
+      insertedEnrolment = res.data;
+      insertErr = null;
+      break;
+    }
+
+    insertErr = res.error as { code?: string; message?: string; details?: string } | null;
+    const errText = `${insertErr?.message || ''} ${insertErr?.details || ''}`;
+
+    if (insertErr?.code === '23505' && /uq_enrolments_student_cohort/i.test(errText)) {
+      return {
+        success: false,
+        error: `Student ${student.student_number} is already enrolled in cohort '${cohort.name}'.`,
+      };
+    }
+
+    const isEnrolmentNumberConflict =
+      insertErr?.code === '23505' &&
+      /uq_enrolments_tenant_number|enrolment_number/i.test(errText);
+
+    if (!isEnrolmentNumberConflict) {
+      break;
+    }
+    if (attempt === 4) {
+      insertErr = {
+        code: '23505',
+        message:
+          'SEQUENCE_CONTENTION_EXCEEDED: Unable to allocate unique enrolment number under concurrent write load after 5 attempts. Please retry.',
+      };
+      break;
+    }
+    await sleepJitter(attempt);
+  }
 
   if (insertErr || !insertedEnrolment) {
     return {
@@ -936,7 +1046,7 @@ export async function createStudentEnrolment(
     ? (currentMeta.audit_trail as StudentAuditTrailEntry[])
     : [];
 
-  await supabase
+  const { error: metaUpdateErr } = await supabase
     .from('students')
     .update({
       metadata: {
@@ -947,6 +1057,10 @@ export async function createStudentEnrolment(
     })
     .eq('id', student.id)
     .eq('tenant_id', tenantId);
+
+  if (metaUpdateErr) {
+    console.warn('[createStudentEnrolment] Student audit_trail metadata update notice:', metaUpdateErr.message);
+  }
 
   // 9. Timeline event logging if student is linked to a customer
   if (student.customer_id) {

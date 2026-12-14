@@ -171,9 +171,13 @@ export async function getEnrolments(
 
     let query = supabase
       .from('enrolments')
-      .select('*, programmes!fk_enrolments_programme_tenant(name), cohorts!fk_enrolments_cohort_tenant(cohort_code, name)', { count: 'exact' });
+      .select(
+        '*, students!fk_enrolments_student_tenant(student_number, first_name, last_name, email, phone), programmes!fk_enrolments_programme_tenant(name), cohorts!fk_enrolments_cohort_tenant(cohort_code, name)',
+        { count: 'exact' }
+      );
 
     // Server-side ordering based on validated allowlist BEFORE range()
+    // Note: student_name was normalized into public.students in schema 14.0.0; order via students(first_name)
     switch (validatedSortField) {
       case 'enrolment_number':
         query = query
@@ -182,7 +186,7 @@ export async function getEnrolments(
         break;
       case 'student_name':
         query = query
-          .order('student_name', { ascending: isAsc })
+          .order('first_name', { referencedTable: 'students', ascending: isAsc })
           .order('enrolment_number', { ascending: false })
           .order('id', { ascending: false });
         break;
@@ -240,9 +244,21 @@ export async function getEnrolments(
 
     if (search.trim()) {
       const q = search.trim();
-      query = query.or(
-        `enrolment_number.ilike.%${q}%,student_name.ilike.%${q}%,student_email.ilike.%${q}%,student_phone.ilike.%${q}%`
-      );
+      const { data: matchedStudents, error: studentSearchErr } = await supabase
+        .from('students')
+        .select('id')
+        .or(`first_name.ilike.%${q}%,last_name.ilike.%${q}%,email.ilike.%${q}%,phone.ilike.%${q}%,student_number.ilike.%${q}%`)
+        .limit(200);
+      if (studentSearchErr) {
+        console.error('[getEnrolments] student search error:', studentSearchErr.message);
+        return { data: [], count: 0, error: studentSearchErr.message };
+      }
+      const matchedIds = (matchedStudents || []).map((s) => s.id).filter(Boolean);
+      if (matchedIds.length > 0) {
+        query = query.or(`enrolment_number.ilike.%${q}%,student_id.in.(${matchedIds.join(',')})`);
+      } else {
+        query = query.ilike('enrolment_number', `%${q}%`);
+      }
     }
 
     const from = (page - 1) * pageSize;
@@ -257,15 +273,30 @@ export async function getEnrolments(
     }
 
     type RawEnrolment = Enrolment & {
+      students?: {
+        student_number?: string;
+        first_name?: string;
+        last_name?: string;
+        email?: string | null;
+        phone?: string | null;
+      };
       programmes?: { name?: string };
       cohorts?: { cohort_code?: string; name?: string };
     };
 
-    const enriched: Enrolment[] = (enrolments as RawEnrolment[]).map((e) => ({
-      ...e,
-      programme_name: e.programmes?.name || 'Not specified',
-      cohort_name: e.cohorts ? `${e.cohorts.cohort_code || ''} - ${e.cohorts.name || ''}`.trim() : (e.cohort || '—'),
-    }));
+    const enriched: Enrolment[] = (enrolments as RawEnrolment[]).map((e) => {
+      const fullName = e.students
+        ? `${e.students.first_name || ''} ${e.students.last_name || ''}`.trim()
+        : '';
+      return {
+        ...e,
+        student_name: fullName || e.student_name || 'Enrolled Student',
+        student_email: e.students?.email ?? e.student_email ?? null,
+        student_phone: e.students?.phone ?? e.student_phone ?? null,
+        programme_name: e.programmes?.name || 'Not specified',
+        cohort_name: e.cohorts ? `${e.cohorts.cohort_code || ''} - ${e.cohorts.name || ''}`.trim() : (e.cohort || '—'),
+      };
+    });
 
     return { data: enriched, count: count ?? 0, error: null };
   } catch (err: unknown) {

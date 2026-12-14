@@ -34,7 +34,7 @@ export async function GET(req: NextRequest) {
     }
 
     const meetingRes = await getMeetingById(identifier);
-    if (meetingRes.error) {
+    if (meetingRes.error && meetingRes.error !== 'Meeting not found') {
       return NextResponse.json(
         { error: 'SERVICE_UNAVAILABLE', message: 'Unable to verify meeting record.' },
         { status: 500 }

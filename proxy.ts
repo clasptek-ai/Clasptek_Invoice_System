@@ -77,12 +77,19 @@ export async function proxy(request: NextRequest) {
     return NextResponse.redirect(loginUrl);
   }
 
-  // Authenticated user accessing /login → redirect to /dashboard
-  if (user && pathname === '/login') {
+  // Authenticated user accessing /login or root / → redirect to /dashboard
+  // (Ensures Next.js App Router dashboard is served at / rather than static public/index.html)
+  if (user && (pathname === '/login' || pathname === '/')) {
     const dashboardUrl = request.nextUrl.clone();
     dashboardUrl.pathname = '/dashboard';
-    dashboardUrl.searchParams.delete('next');
-    return NextResponse.redirect(dashboardUrl);
+    if (pathname === '/login') {
+      dashboardUrl.searchParams.delete('next');
+    }
+    const redirectResponse = NextResponse.redirect(dashboardUrl);
+    supabaseResponse.cookies.getAll().forEach((cookie) => {
+      redirectResponse.cookies.set(cookie);
+    });
+    return redirectResponse;
   }
 
   return supabaseResponse;

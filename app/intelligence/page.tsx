@@ -24,11 +24,17 @@ export default async function IntelligencePage() {
   }
 
   const tenantId = session.tenantId;
-  const initialMetrics = await getManagementDashboardMetrics(tenantId, 'all_time');
+  let initialMetrics = null;
+  let loadError: string | null = null;
+  try {
+    initialMetrics = await getManagementDashboardMetrics(tenantId, 'all_time');
+  } catch (err: unknown) {
+    loadError = err instanceof Error ? err.message : 'Unable to load management intelligence metrics.';
+  }
 
   return (
     <div className="cp-main-area" style={{ flex: 1, padding: '24px 32px', overflowY: 'auto' }}>
-      <IntelligencePageClient initialMetrics={initialMetrics} />
+      <IntelligencePageClient initialMetrics={initialMetrics} initialError={loadError} />
     </div>
   );
 }

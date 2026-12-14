@@ -39,42 +39,86 @@ export async function POST(request: NextRequest) {
     const supabase = await createServerClient();
 
     if (action === 'CHECK_DEPENDENCIES') {
-      const { data: enrolments } = await supabase
+      const { data: enrolments, error: enrErr } = await supabase
         .from('enrolments')
-        .select('id, enrolment_number, student_name, certificate_issued, certificate_number')
+        .select('id, enrolment_number, student_id, certificate_issued, certificate_number')
         .in('id', enrolmentIds)
         .eq('tenant_id', session.tenantId);
 
-      const reports = await Promise.all(
-        (enrolments || []).map(async (en) => {
-          // Check certificates
-          const hasCert = Boolean(en.certificate_issued || en.certificate_number);
+      if (enrErr) {
+        return NextResponse.json(
+          { error: 'Unable to inspect enrolment dependencies.' },
+          { status: 503 }
+        );
+      }
 
-          // Check attendance records (check 'attendance' table first, fallback if needed)
-          const { count: attCount } = await supabase
-            .from('attendance')
-            .select('id', { count: 'exact', head: true })
-            .eq('enrolment_id', en.id);
-
-          const totalDeps = (hasCert ? 1 : 0) + (attCount || 0);
-          const canDelete = totalDeps === 0;
-
-          return {
-            id: en.id,
-            identifier: `${en.enrolment_number} (${en.student_name})`,
-            canDelete,
-            blockedReason: !canDelete
-              ? `Enrolment has ${hasCert ? 'an issued certificate' : ''}${hasCert && attCount ? ' and ' : ''}${attCount ? `${attCount} class attendance marks` : ''}. Use Withdraw/Cancel instead.`
-              : null,
-            dependencies: [
-              { label: 'Issued Certificate', count: hasCert ? 1 : 0 },
-              { label: 'Attendance Records', count: attCount || 0 },
-            ],
-          };
-        })
+      const studentIds = Array.from(
+        new Set((enrolments || []).map((en) => en.student_id).filter(Boolean))
       );
+      let studentNameMap = new Map<string, string>();
+      if (studentIds.length > 0) {
+        const { data: students, error: stuErr } = await supabase
+          .from('students')
+          .select('id, first_name, last_name, student_number')
+          .eq('tenant_id', session.tenantId)
+          .in('id', studentIds);
+        if (stuErr) {
+          return NextResponse.json(
+            { error: 'Unable to verify student records for enrolment dependency check.' },
+            { status: 503 }
+          );
+        }
+        studentNameMap = new Map(
+          (students || []).map((s) => [
+            s.id,
+            `${s.first_name || ''} ${s.last_name || ''}`.trim() || s.student_number || s.id,
+          ])
+        );
+      }
 
-      return NextResponse.json({ ok: true, reports });
+      try {
+        const reports = await Promise.all(
+          (enrolments || []).map(async (en) => {
+            const hasCert = Boolean(en.certificate_issued || en.certificate_number);
+
+            const { count: attCount, error: attErr } = await supabase
+              .from('attendance')
+              .select('id', { count: 'exact', head: true })
+              .eq('tenant_id', session.tenantId)
+              .eq('enrolment_id', en.id);
+
+            if (attErr) {
+              throw new Error(attErr.message);
+            }
+
+            const totalDeps = (hasCert ? 1 : 0) + (attCount || 0);
+            const canDelete = totalDeps === 0;
+            const studentLabel = en.student_id ? studentNameMap.get(en.student_id) : null;
+
+            return {
+              id: en.id,
+              identifier: studentLabel
+                ? `${en.enrolment_number} (${studentLabel})`
+                : en.enrolment_number,
+              canDelete,
+              blockedReason: !canDelete
+                ? `Enrolment has ${hasCert ? 'an issued certificate' : ''}${hasCert && attCount ? ' and ' : ''}${attCount ? `${attCount} class attendance marks` : ''}. Use Withdraw/Cancel instead.`
+                : null,
+              dependencies: [
+                { label: 'Issued Certificate', count: hasCert ? 1 : 0 },
+                { label: 'Attendance Records', count: attCount || 0 },
+              ],
+            };
+          })
+        );
+
+        return NextResponse.json({ ok: true, reports });
+      } catch {
+        return NextResponse.json(
+          { error: 'Unable to verify attendance dependencies for enrolments.' },
+          { status: 503 }
+        );
+      }
     }
 
     if (action === 'UPDATE_STATUS' || action === 'WITHDRAW') {

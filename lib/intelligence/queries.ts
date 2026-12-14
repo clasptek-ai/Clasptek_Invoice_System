@@ -68,12 +68,13 @@ export function getDateFilterThreshold(scope: DateFilterScope): string | null {
  */
 export async function getManagementDashboardMetrics(
   tenantId?: string,
-  _scope: DateFilterScope = 'all_time'
+  scope: DateFilterScope = 'all_time'
 ): Promise<ManagementDashboardMetrics> {
   const resolvedTenant = tenantId || await getFinanceTenantId();
   const supabase = await createServerClient();
+  const dateThreshold = getDateFilterThreshold(scope);
 
-  // Execute queries across modules in parallel
+  // Execute queries across modules in parallel (schema-aligned with PostgreSQL 14.0.0)
   const [
     enquiriesRes,
     applicationsRes,
@@ -92,15 +93,17 @@ export async function getManagementDashboardMetrics(
     auditLogsRes,
     receivablesAgeingData,
     customerTimelineRes,
+    invoicesHealthRes,
+    paymentsHealthRes,
   ] = await Promise.all([
     supabase.from('enquiries').select('id, student_name, email, phone, programme_id, status, notes, created_at').eq('tenant_id', resolvedTenant),
     supabase.from('crm_intake_applications').select('id, status, created_at').eq('tenant_id', resolvedTenant),
     supabase.from('students').select('id, student_number, first_name, last_name, email, status, created_at').eq('tenant_id', resolvedTenant),
-    supabase.from('enrolments').select('id, student_name, enrolment_number, status, programme_id, cohort_id, agreed_tuition_fee, certificate_issued, created_at').eq('tenant_id', resolvedTenant),
+    supabase.from('enrolments').select('id, student_id, enrolment_number, status, programme_id, cohort_id, agreed_tuition_fee, certificate_issued, created_at').eq('tenant_id', resolvedTenant),
     supabase.from('programmes').select('id, code, name, tuition_fee, status').eq('tenant_id', resolvedTenant),
     supabase.from('cohorts').select('id, cohort_code, name, status, start_date, end_date').eq('tenant_id', resolvedTenant),
-    supabase.from('training_sessions').select('id, cohort_id, session_number, title, session_date, start_time, end_time, status, delivery_mode').eq('tenant_id', resolvedTenant).order('session_date', { ascending: true }),
-    supabase.from('attendance').select('id, status, marked_at').eq('tenant_id', resolvedTenant),
+    supabase.from('training_sessions').select('id, cohort_id, session_number, session_title, session_date, start_time, end_time, status, delivery_mode').eq('tenant_id', resolvedTenant).order('session_date', { ascending: true }),
+    supabase.from('attendance').select('id, attendance_status, recorded_at').eq('tenant_id', resolvedTenant),
     supabase.from('facilitator_reports').select('id, status, created_at').eq('tenant_id', resolvedTenant),
     getMeetings(),
     getFinancialMetrics(resolvedTenant),
@@ -110,14 +113,50 @@ export async function getManagementDashboardMetrics(
     supabase.from('finance_audit_log').select('id, action, entity_type, entity_id, entity_name, actor_role, reason, created_at').eq('tenant_id', resolvedTenant).order('created_at', { ascending: false }).limit(25),
     getReceivablesAgeing(resolvedTenant),
     supabase.from('customer_timeline').select('enquiry_id, next_follow_up_date').eq('tenant_id', resolvedTenant).not('next_follow_up_date', 'is', null),
+    supabase.from('invoices').select('id', { count: 'exact', head: true }).eq('tenant_id', resolvedTenant),
+    supabase.from('payments').select('id', { count: 'exact', head: true }).eq('tenant_id', resolvedTenant),
   ]);
 
-  // 1. Admissions Intelligence
-  if (studentsRes.error) console.error('[getIntelligenceOverview] students query error:', studentsRes.error.message);
-  if (enrolmentsRes.error) console.error('[getIntelligenceOverview] enrolments query error:', enrolmentsRes.error.message);
+  // Fail closed on ANY query failure so failed database reads are NEVER silently represented as zero KPIs
+  const queryFailures: string[] = [];
+  const checkRes = (label: string, res: { error?: { message?: string } | string | null } | null | undefined) => {
+    if (res && res.error) {
+      const msg = typeof res.error === 'string' ? res.error : res.error.message || 'Query failed';
+      queryFailures.push(`${label}: ${msg}`);
+    }
+  };
+  checkRes('enquiries', enquiriesRes);
+  checkRes('crm_intake_applications', applicationsRes);
+  checkRes('students', studentsRes);
+  checkRes('enrolments', enrolmentsRes);
+  checkRes('programmes', programmesRes);
+  checkRes('cohorts', cohortsRes);
+  checkRes('training_sessions', trainingSessionsRes);
+  checkRes('attendance', attendanceRes);
+  checkRes('facilitator_reports', reportsRes);
+  checkRes('meetings', meetingsData);
+  checkRes('personnel', personnelRes);
+  checkRes('payslips', payslipsRes);
+  checkRes('certificates', certificatesRes);
+  checkRes('finance_audit_log', auditLogsRes);
+  checkRes('customer_timeline', customerTimelineRes);
+  checkRes('invoices', invoicesHealthRes);
+  checkRes('payments', paymentsHealthRes);
 
-  const enquiries = enquiriesRes.data || [];
-  const applications = applicationsRes.data || [];
+  if (queryFailures.length > 0) {
+    console.error('[getManagementDashboardMetrics] Authoritative query error(s):', queryFailures.join(' | '));
+    throw new Error(`INTELLIGENCE_QUERY_FAILED: ${queryFailures.join('; ')}`);
+  }
+
+  const inScope = (isoOrDate: string | null | undefined): boolean => {
+    if (!dateThreshold) return true;
+    if (!isoOrDate) return false;
+    return isoOrDate.slice(0, 10) >= dateThreshold;
+  };
+
+  // 1. Admissions Intelligence
+  const enquiries = (enquiriesRes.data || []).filter(e => inScope(e.created_at));
+  const applications = (applicationsRes.data || []).filter(a => inScope(a.created_at));
   const totalEnquiries = enquiries.length;
   const totalApplications = applications.length;
 
@@ -149,13 +188,13 @@ export async function getManagementDashboardMetrics(
     applicationStatusBreakdown: appStatusMap,
     topProgrammes: (programmesRes.data || []).map(p => ({
       programmeName: p.name,
-      count: (enrolmentsRes.data || []).filter(e => e.programme_id === p.id).length,
+      count: (enrolmentsRes.data || []).filter(e => inScope(e.created_at) && e.programme_id === p.id).length,
     })),
   };
 
   // 2. Academic Intelligence
-  const students = studentsRes.data || [];
-  const enrolments = enrolmentsRes.data || [];
+  const students = (studentsRes.data || []).filter(s => inScope(s.created_at));
+  const enrolments = (enrolmentsRes.data || []).filter(e => inScope(e.created_at));
   const programmes = programmesRes.data || [];
   const cohorts = cohortsRes.data || [];
 
@@ -196,9 +235,9 @@ export async function getManagementDashboardMetrics(
   };
 
   // 3. Training Intelligence
-  const sessions = trainingSessionsRes.data || [];
-  const attendance = attendanceRes.data || [];
-  const reports = reportsRes.data || [];
+  const sessions = (trainingSessionsRes.data || []).filter(s => inScope(s.session_date));
+  const attendance = (attendanceRes.data || []).filter(a => inScope(a.recorded_at));
+  const reports = (reportsRes.data || []).filter(r => inScope(r.created_at));
 
   const totalSessions = sessions.length;
   const completedSessions = sessions.filter(s => s.status === 'COMPLETED').length;
@@ -210,7 +249,7 @@ export async function getManagementDashboardMetrics(
   let absentCount = 0;
 
   attendance.forEach(a => {
-    const st = (a.status || '').toUpperCase();
+    const st = (a.attendance_status || '').toUpperCase();
     if (st === 'PRESENT') presentCount++;
     else if (st === 'LATE') lateCount++;
     else if (st === 'EXCUSED') excusedCount++;
@@ -220,7 +259,7 @@ export async function getManagementDashboardMetrics(
   const totalAtt = presentCount + lateCount + excusedCount + absentCount;
   const attRate = totalAtt > 0
     ? Math.round(((presentCount + lateCount) / totalAtt) * 100)
-    : 100;
+    : 0;
 
   const training: TrainingIntelligence = {
     totalSessions,
@@ -233,7 +272,7 @@ export async function getManagementDashboardMetrics(
       excused: excusedCount,
       absent: absentCount,
     },
-    totalReportsSubmitted: reports.filter(r => r.status === 'SUBMITTED' || r.status === 'VERIFIED').length,
+    totalReportsSubmitted: reports.filter(r => r.status === 'SUBMITTED' || r.status === 'REVIEWED' || r.status === 'VERIFIED').length,
     facilitatorsActive: (personnelRes.data || []).filter(p => p.employee_type === 'facilitator' && p.employment_status === 'active').length,
   };
 
@@ -296,7 +335,7 @@ export async function getManagementDashboardMetrics(
   };
 
   // 7. Lifecycle & Customer Journey Metrics
-  const rawCerts = certificatesRes.data || [];
+  const rawCerts = (certificatesRes.data || []).filter(c => inScope(c.created_at));
   const certsIssuedCount = rawCerts.filter(c => (c.status || '').toUpperCase() === 'ISSUED').length;
   const certsFromEnr = enrolments.filter(e => e.certificate_issued === true).length;
   const totalCertificates = Math.max(certsIssuedCount, certsFromEnr);
@@ -415,7 +454,7 @@ export async function getManagementDashboardMetrics(
     .map(s => ({
       id: s.id,
       sessionNumber: Number(s.session_number || 1),
-      title: s.title,
+      title: s.session_title,
       sessionDate: s.session_date,
       startTime: s.start_time || '10:00',
       endTime: s.end_time || '12:00',
@@ -492,6 +531,8 @@ export async function getUnifiedReports(
       supabase.from('invoices').select('*').eq('tenant_id', resolvedTenant).order('invoice_date', { ascending: false }).limit(25),
       supabase.from('payments').select('*').eq('tenant_id', resolvedTenant).order('payment_date', { ascending: false }).limit(25),
     ]);
+    if (invRes.error) throw new Error(`Failed to load finance invoices report: ${invRes.error.message}`);
+    if (payRes.error) throw new Error(`Failed to load finance payments report: ${payRes.error.message}`);
 
     (invRes.data || []).forEach(inv => {
       items.push({
@@ -524,6 +565,7 @@ export async function getUnifiedReports(
   // 2. Academic Cohorts & Enrolments
   if (category === 'ALL' || category === 'ACADEMIC') {
     const cohortsRes = await supabase.from('cohorts').select('*').eq('tenant_id', resolvedTenant).limit(20);
+    if (cohortsRes.error) throw new Error(`Failed to load academic cohorts report: ${cohortsRes.error.message}`);
     (cohortsRes.data || []).forEach(c => {
       items.push({
         id: `coh_${c.id}`,
@@ -541,13 +583,14 @@ export async function getUnifiedReports(
   // 3. Training Sessions & Reports
   if (category === 'ALL' || category === 'TRAINING') {
     const sessRes = await supabase.from('training_sessions').select('*').eq('tenant_id', resolvedTenant).limit(20);
+    if (sessRes.error) throw new Error(`Failed to load training sessions report: ${sessRes.error.message}`);
     (sessRes.data || []).forEach(s => {
       items.push({
         id: `sess_${s.id}`,
         category: 'TRAINING',
         referenceNo: `SESS-${s.session_number || 1}`,
         date: s.session_date,
-        title: `Training: ${s.title}`,
+        title: `Training: ${s.session_title}`,
         subTitle: `${s.start_time} - ${s.end_time}`,
         primaryValue: s.delivery_mode,
         status: s.status.toUpperCase(),
@@ -558,6 +601,7 @@ export async function getUnifiedReports(
   // 4. Admissions Applications
   if (category === 'ALL' || category === 'ADMISSIONS') {
     const appRes = await supabase.from('crm_intake_applications').select('*').eq('tenant_id', resolvedTenant).limit(20);
+    if (appRes.error) throw new Error(`Failed to load admissions applications report: ${appRes.error.message}`);
     (appRes.data || []).forEach(a => {
       items.push({
         id: `app_${a.id}`,
@@ -575,6 +619,7 @@ export async function getUnifiedReports(
   // 5. Payroll Statements
   if (category === 'ALL' || category === 'PAYROLL') {
     const pslRes = await supabase.from('payslips').select('*').eq('tenant_id', resolvedTenant).limit(20);
+    if (pslRes.error) throw new Error(`Failed to load payroll statements report: ${pslRes.error.message}`);
     (pslRes.data || []).forEach(p => {
       items.push({
         id: `psl_${p.id}`,

@@ -339,7 +339,7 @@ export async function getMeetings(filters?: {
       new Set(all.map((m) => m.facilitatorId).filter((id): id is string => Boolean(id)))
     );
     const [cohortsRes, personnelRes, progRes] = await Promise.all([
-      supabase.from('cohorts').select('id, name, programme_id, metadata').eq('tenant_id', tenantId),
+      supabase.from('cohorts').select('id, name, programme_id, cohort_code').eq('tenant_id', tenantId),
       session.role === 'Facilitator'
         ? visibleFacilitatorIds.length > 0
           ? supabase
@@ -347,10 +347,19 @@ export async function getMeetings(filters?: {
               .select('id, full_name, first_name, last_name')
               .eq('tenant_id', tenantId)
               .in('id', visibleFacilitatorIds)
-          : Promise.resolve({ data: [] })
+          : Promise.resolve({ data: [], error: null })
         : supabase.from('personnel').select('id, full_name, first_name, last_name').eq('tenant_id', tenantId),
       supabase.from('programmes').select('id, name').eq('tenant_id', tenantId),
     ]);
+
+    if (cohortsRes.error || personnelRes.error || progRes.error) {
+      const auxErr =
+        cohortsRes.error?.message ||
+        personnelRes.error?.message ||
+        progRes.error?.message ||
+        'Failed to load meeting relational metadata';
+      return { data: [], error: auxErr };
+    }
 
     const progMap = new Map((progRes.data || []).map((p) => [p.id, p.name]));
     const persMap = new Map(
@@ -361,8 +370,7 @@ export async function getMeetings(filters?: {
     );
     const cohortMap = new Map(
       (cohortsRes.data || []).map((c) => {
-        const meta = (c.metadata as Record<string, unknown>) || {};
-        const code = (meta.cohort_code as string) || (meta.cohortCode as string) || c.id;
+        const code = (c.cohort_code as string) || c.id;
         const pName = c.programme_id ? progMap.get(c.programme_id) || '' : '';
         return [c.id, { name: c.name, code, programmeName: pName, programmeId: c.programme_id }];
       })
@@ -452,7 +460,11 @@ export async function getMeetingById(idOrPublicId: string): Promise<{
       .is('deleted_at', null)
       .maybeSingle();
 
-    if (error || !row) {
+    if (error) {
+      return { data: null, error: error.message || 'Database error verifying meeting record' };
+    }
+
+    if (!row) {
       return { data: null, error: 'Meeting not found' };
     }
 

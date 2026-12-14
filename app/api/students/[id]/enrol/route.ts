@@ -84,7 +84,10 @@ export async function POST(
     });
 
     if (!result.success) {
-      return NextResponse.json({ error: result.error }, { status: 400 });
+      const errMsg = result.error || 'Failed to enrol student.';
+      const isConflict =
+        errMsg.includes('already enrolled') || errMsg.includes('SEQUENCE_CONTENTION_EXCEEDED');
+      return NextResponse.json({ error: errMsg }, { status: isConflict ? 409 : 400 });
     }
 
     return NextResponse.json({

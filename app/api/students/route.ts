@@ -24,6 +24,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
 import { STUDENTS_ALLOWED_ROLES } from '@/types/auth';
 import { createServerClient } from '@/lib/supabase/server';
+import { fetchAllRows } from '@/lib/supabase/fetch-all';
 import { generateNextStudentNumber } from '@/lib/students/mutations';
 import { normalizeEmail, normalizePhone } from '@/lib/students/deduplication';
 import type { StudentStatus, StudentAuditTrailEntry } from '@/types/students';
@@ -163,15 +164,22 @@ export async function POST(request: NextRequest) {
 
     const supabase = await createServerClient();
 
-    // 4. Concurrency-Safe Deduplication Check
+    // 4. Concurrency-Safe Deduplication Check (fail-closed on query failure; paginated past 1,000-row cap)
     if (email) {
       const normEmail = normalizeEmail(email);
-      const { data: existingEmail } = await supabase
+      const { data: existingEmail, error: emailDedupErr } = await supabase
         .from('students')
         .select('id, student_number, first_name, last_name, email')
         .eq('tenant_id', session.tenantId)
         .ilike('email', normEmail)
         .limit(1);
+
+      if (emailDedupErr) {
+        return NextResponse.json(
+          { error: `Unable to verify duplicate student email: ${emailDedupErr.message}` },
+          { status: 503 }
+        );
+      }
 
       if (existingEmail && existingEmail.length > 0) {
         const match = existingEmail[0];
@@ -187,10 +195,33 @@ export async function POST(request: NextRequest) {
     if (phone) {
       const normPhone = normalizePhone(phone);
       if (normPhone) {
-        const { data: existingPhone } = await supabase
-          .from('students')
-          .select('id, student_number, first_name, last_name, phone')
-          .eq('tenant_id', session.tenantId);
+        const { data: existingPhone, error: phoneDedupErr, truncated: phoneTruncated } = await fetchAllRows<{
+          id: string;
+          student_number: string;
+          first_name: string;
+          last_name: string;
+          phone: string | null;
+        }>(
+          (from, to) =>
+            supabase
+              .from('students')
+              .select('id, student_number, first_name, last_name, phone')
+              .eq('tenant_id', session.tenantId)
+              .not('phone', 'is', null)
+              .range(from, to),
+          { pageSize: 1000, maxRows: 100000 }
+        );
+
+        if (phoneDedupErr || phoneTruncated) {
+          return NextResponse.json(
+            {
+              error: phoneDedupErr
+                ? `Unable to verify duplicate student phone: ${phoneDedupErr.message}`
+                : 'Student directory phone scan exceeded safety pagination limit.',
+            },
+            { status: 503 }
+          );
+        }
 
         const phoneMatch = (existingPhone || []).find((s) => normalizePhone(s.phone) === normPhone);
         if (phoneMatch) {
@@ -314,41 +345,81 @@ export async function POST(request: NextRequest) {
       console.warn('[POST /api/students] Customer resolution exception:', custEx);
     }
 
-    const studentPayload = {
-      id: internalId,
-      tenant_id: session.tenantId,
-      customer_id: resolvedCustomerId,
-      user_id: null,
-      student_number: studentNumber,
-      first_name: firstName,
-      last_name: lastName,
-      email: email || null,
-      phone: phone || null,
-      gender: gender || null,
-      address: address || null,
-      emergency_contact_name: sponsorName || null,
-      emergency_contact_phone: sponsorPhone || null,
-      status: 'ACTIVE' as StudentStatus,
-      metadata,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
+    let currentStudentNumber = studentNumber;
+    let insertedStudent: Record<string, unknown> | null = null;
+    let insertError: { code?: string; message?: string; details?: string } | null = null;
 
-    const { data: insertedStudent, error: insertError } = await supabase
-      .from('students')
-      .insert(studentPayload)
-      .select('*')
-      .single();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      initialAudit.new_value = { student_number: currentStudentNumber, status: 'ACTIVE' };
+      const studentPayload = {
+        id: internalId,
+        tenant_id: session.tenantId,
+        customer_id: resolvedCustomerId,
+        user_id: null,
+        student_number: currentStudentNumber,
+        first_name: firstName,
+        last_name: lastName,
+        email: email || null,
+        phone: phone || null,
+        gender: gender || null,
+        address: address || null,
+        emergency_contact_name: sponsorName || null,
+        emergency_contact_phone: sponsorPhone || null,
+        status: 'ACTIVE' as StudentStatus,
+        metadata,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+
+      const res = await supabase
+        .from('students')
+        .insert(studentPayload)
+        .select('*')
+        .single();
+
+      if (!res.error && res.data) {
+        insertedStudent = res.data;
+        insertError = null;
+        break;
+      }
+
+      insertError = res.error as { code?: string; message?: string; details?: string } | null;
+      const errText = `${insertError?.message || ''} ${insertError?.details || ''}`;
+      if (insertError?.code === '23505' && /students_tenant_id_email_key/i.test(errText)) {
+        insertError = {
+          code: '23505',
+          message: `A student with email '${email}' is already registered in this organization.`,
+        };
+        break;
+      }
+      const isNumberCollision =
+        insertError?.code === '23505' &&
+        /student_number|students_tenant_id_student_number_key/i.test(errText);
+      if (!isNumberCollision) {
+        break;
+      }
+      if (attempt === 4) {
+        insertError = {
+          code: '23505',
+          message:
+            'SEQUENCE_CONTENTION_EXCEEDED: Unable to allocate unique student number under concurrent write load after 5 attempts. Please retry.',
+        };
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15 + attempt * 20));
+      currentStudentNumber = await generateNextStudentNumber(supabase, session.tenantId, registrationDate);
+    }
 
     if (insertError || !insertedStudent) {
       if (resolvedCustomerId && resolvedCustomerId === `cust_${internalId}`) {
-        // Safe rollback: delete newly created customer ledger record to prevent orphan
-        await supabase.from('customers').delete().eq('id', resolvedCustomerId);
+        // Safe rollback: delete newly created customer ledger record scoped strictly to tenant
+        await supabase.from('customers').delete().eq('id', resolvedCustomerId).eq('tenant_id', session.tenantId);
       }
       console.error('[POST /api/students] Insert error:', insertError);
+      const statusCode = insertError?.code === '23505' ? 409 : 500;
       return NextResponse.json(
         { error: insertError?.message || 'Failed to create student record in database.' },
-        { status: 500 }
+        { status: statusCode }
       );
     }
 
@@ -356,7 +427,7 @@ export async function POST(request: NextRequest) {
       {
         success: true,
         student: insertedStudent,
-        message: `Student ${studentNumber} (${derivedFullName}) successfully registered.`,
+        message: `Student ${currentStudentNumber} (${derivedFullName}) successfully registered.`,
       },
       { status: 201 }
     );

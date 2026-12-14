@@ -11,7 +11,8 @@ import type { ManagementDashboardMetrics, DateFilterScope } from '@/types/intell
 import { downloadSafeCsv } from '@/lib/utils/csv';
 
 interface IntelligencePageClientProps {
-  initialMetrics: ManagementDashboardMetrics;
+  initialMetrics: ManagementDashboardMetrics | null;
+  initialError?: string | null;
 }
 
 function fmtMoney(n: number): string {
@@ -20,8 +21,9 @@ function fmtMoney(n: number): string {
   return (v < 0 ? '-₦' : '₦') + absFormatted;
 }
 
-export function IntelligencePageClient({ initialMetrics }: IntelligencePageClientProps) {
-  const [metrics, setMetrics] = useState<ManagementDashboardMetrics>(initialMetrics);
+export function IntelligencePageClient({ initialMetrics, initialError = null }: IntelligencePageClientProps) {
+  const [metrics, setMetrics] = useState<ManagementDashboardMetrics | null>(initialMetrics);
+  const [loadError, setLoadError] = useState<string | null>(initialError);
   const [activeTab, setActiveTab] = useState<'overview' | 'admissions' | 'academics' | 'training' | 'finance' | 'payroll'>('overview');
   const [dateScope, setDateScope] = useState<DateFilterScope>('all_time');
   const [isLoading, setIsLoading] = useState(false);
@@ -30,18 +32,41 @@ export function IntelligencePageClient({ initialMetrics }: IntelligencePageClien
   const handleScopeChange = async (scope: DateFilterScope) => {
     setDateScope(scope);
     setIsLoading(true);
+    setLoadError(null);
     try {
       const res = await fetch(`/api/intelligence/overview?scope=${scope}`);
       const data = await res.json();
-      if (res.ok && data.success) {
+      if (res.ok && data.success && data.metrics) {
         setMetrics(data.metrics);
+      } else {
+        setLoadError(data.error || 'Failed to load intelligence metrics for selected scope.');
       }
     } catch (err) {
       console.error('Failed to update scope:', err);
+      setLoadError(err instanceof Error ? err.message : 'Network error loading intelligence metrics.');
     } finally {
       setIsLoading(false);
     }
   };
+
+  if (!metrics) {
+    return (
+      <div
+        role="alert"
+        className="cp-card"
+        style={{
+          padding: '20px 24px',
+          background: '#FEF2F2',
+          border: '1px solid #FECACA',
+          color: '#991B1B',
+          fontSize: '13.5px',
+          fontWeight: 600,
+        }}
+      >
+        Unable to load authoritative Management Intelligence metrics: {loadError || 'Database query error.'}
+      </div>
+    );
+  }
 
   // Export CSV
   const handleExportCSV = () => {
@@ -75,6 +100,23 @@ export function IntelligencePageClient({ initialMetrics }: IntelligencePageClien
 
   return (
     <div>
+      {loadError && (
+        <div
+          role="alert"
+          style={{
+            marginBottom: '16px',
+            padding: '12px 16px',
+            borderRadius: '6px',
+            background: '#FEF2F2',
+            border: '1px solid #FECACA',
+            color: '#991B1B',
+            fontSize: '13px',
+            fontWeight: 600,
+          }}
+        >
+          {loadError}
+        </div>
+      )}
       {/* Top Banner */}
       <div className="cp-card" style={{ marginBottom: '20px', borderLeft: '4px solid var(--primary, #0284c7)', padding: '16px 20px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '14px' }}>

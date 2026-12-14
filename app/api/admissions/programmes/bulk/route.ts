@@ -80,7 +80,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (action === 'UPDATE_STATUS' || action === 'DEACTIVATE') {
-      const targetStatus = action === 'DEACTIVATE' ? 'inactive' : status || 'inactive';
+      const targetStatus = action === 'DEACTIVATE' ? 'archived' : status || 'archived';
 
       const { error, count } = await supabase
         .from('programmes')
