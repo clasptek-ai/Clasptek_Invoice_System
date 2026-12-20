@@ -403,20 +403,26 @@ const statements = parseStatements(rawSql);
 const finalState = createAuth31BaselineState();
 let appliedMeta;
 
-runTest('MREC-01', 'Migration filename follows YYYYMMDD convention and sorts after latest existing migration', () => {
+runTest('MREC-01', 'Migration filename follows YYYYMMDD convention, matches verbatim SHA-256 provenance, and respects dependency ordering', () => {
+  const crypto = require('crypto');
   assert.match(MIGRATION_FILENAME, /^\d{8}_[a-z0-9_]+\.sql$/);
-  const allMigs = fs
-    .readdirSync(path.join(WORKTREE_ROOT, 'migrations'))
-    .filter((f) => f.endsWith('.sql'))
-    .sort();
+  const actualSha256 = crypto.createHash('sha256').update(fs.readFileSync(MIGRATION_PATH)).digest('hex');
   assert.strictEqual(
-    allMigs[allMigs.length - 1],
-    MIGRATION_FILENAME,
-    `Expected ${MIGRATION_FILENAME} to sort last; found ${allMigs[allMigs.length - 1]}`
+    actualSha256,
+    'a1b5577e6023db8511a532a8f680eed8d92bd09934da022c82134817f42ed58b',
+    'Restored M-REC migration must match verbatim AUTH-25 SHA-256 provenance checksum'
+  );
+  assert(
+    MIGRATION_FILENAME > '20261010_meeting_recording_consent_audit.sql',
+    'M-REC must sort after its prerequisite 20261010_meeting_recording_consent_audit.sql'
   );
   assert(
     MIGRATION_FILENAME > '20261102_atomic_last_super_admin.sql',
     'Migration filename must sort after 20261102_atomic_last_super_admin.sql'
+  );
+  assert(
+    MIGRATION_FILENAME < '20261202_auth47_wave2b3b_governance_rpc_option_b.sql',
+    'M-REC must sort prior to December 2026 AUTH-47 governance/ACL migrations'
   );
 });
 
