@@ -69,18 +69,50 @@ BEGIN
 END
 $$;
 
--- Allow migration role to assign function ownership under PG17 CREATEROLE rules
+-- Allow migration role to assign function ownership under PG16/17 non-superuser CREATEROLE rules
 DO $$
 BEGIN
-  IF NOT pg_catalog.pg_has_role(CURRENT_USER, 'clasptek_governance_definer', 'MEMBER') THEN
-    EXECUTE pg_catalog.format('GRANT clasptek_governance_definer TO %I', CURRENT_USER);
+  IF NOT pg_catalog.pg_has_role(CURRENT_USER, 'clasptek_governance_definer', 'SET') THEN
+    EXECUTE pg_catalog.format('GRANT clasptek_governance_definer TO %I WITH SET TRUE', CURRENT_USER);
   END IF;
 END
 $$;
 
-GRANT USAGE ON SCHEMA public, auth TO clasptek_governance_definer;
-GRANT EXECUTE ON FUNCTION auth.uid() TO clasptek_governance_definer;
+GRANT USAGE ON SCHEMA public TO clasptek_governance_definer;
+-- PG17 non-superuser CREATEROLE requires the new owner to hold CREATE on schema public
+-- during ALTER FUNCTION ... OWNER TO. Granted strictly inside this transaction and
+-- immediately revoked before COMMIT so clasptek_governance_definer retains ZERO CREATE privilege.
+GRANT CREATE ON SCHEMA public TO clasptek_governance_definer;
 GRANT EXECUTE ON FUNCTION public.is_super_admin_in_tenant(UUID) TO clasptek_governance_definer;
+
+-- Managed Supabase hosts grant postgres USAGE on schema auth WITHOUT GRANT OPTION,
+-- so postgres cannot grant schema auth USAGE to a custom NOLOGIN definer role.
+-- These minimal postgres-owned wrappers read ONLY the caller's request JWT GUCs
+-- (never auth.users) and are EXECUTE-granted strictly to clasptek_governance_definer.
+CREATE OR REPLACE FUNCTION public._gov_auth_uid()
+RETURNS UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, auth
+AS $$
+  SELECT auth.uid();
+$$;
+
+CREATE OR REPLACE FUNCTION public._gov_auth_role()
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, auth
+AS $$
+  SELECT auth.role();
+$$;
+
+REVOKE ALL ON FUNCTION public._gov_auth_uid() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._gov_auth_role() FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public._gov_auth_uid() TO clasptek_governance_definer;
+GRANT EXECUTE ON FUNCTION public._gov_auth_role() TO clasptek_governance_definer;
 
 -- Row-scoped active canonical role helper (eliminates LIMIT 1 ambiguity without broadening roles)
 CREATE OR REPLACE FUNCTION public.get_auth_user_role_in_tenant(p_tenant_id UUID)
@@ -149,18 +181,34 @@ CREATE POLICY audit_log_staff_insert
     )
   );
 
--- Explicit least-privilege INSERT policy for clasptek_governance_definer (requires active Super Admin caller)
+-- Explicit least-privilege INSERT policy for clasptek_governance_definer
+-- - Authenticated RPCs require actor_id = auth.uid() and active Super Admin in tenant
+-- - Server-only finalize_invitation_dispatch (service_role EXECUTE only) may insert
+--   invitation outcome audit actions with a validated non-null Super Admin actor_id
 DROP POLICY IF EXISTS audit_log_governance_definer_insert ON public.finance_audit_log;
 CREATE POLICY audit_log_governance_definer_insert
   ON public.finance_audit_log
   FOR INSERT
   TO clasptek_governance_definer
   WITH CHECK (
-    actor_id = auth.uid()
-    AND public.is_super_admin_in_tenant(tenant_id)
+    (
+      actor_id = public._gov_auth_uid()
+      AND public.is_super_admin_in_tenant(tenant_id)
+    )
+    OR (
+      public._gov_auth_role() = 'service_role'
+      AND actor_id IS NOT NULL
+      AND action IN (
+        'INVITATION_RESENT',
+        'INVITATION_DISPATCH_FAILED',
+        'INVITATION_DISPATCH_UNCERTAIN'
+      )
+    )
   );
 
--- Prevent authenticated/anon callers from forging sensitive controlled audit actions directly
+-- Prevent authenticated, anon, AND service_role callers from forging sensitive controlled audit actions directly
+-- (Only clasptek_governance_definer executing inside the 4 audited RPCs may write these actions;
+--  M1 service_role INSERT-only remains fully intact for all ordinary audit actions.)
 CREATE OR REPLACE FUNCTION public.enforce_reserved_audit_actions()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -168,7 +216,7 @@ SECURITY INVOKER
 SET search_path = pg_catalog, public, auth
 AS $$
 BEGIN
-  IF CURRENT_USER IN ('authenticated', 'anon') THEN
+  IF CURRENT_USER IN ('authenticated', 'anon', 'service_role') THEN
     IF NEW.action IN (
       'PROGRAMME_CREATED',
       'INVITATION_RESENT',
@@ -202,7 +250,10 @@ CREATE POLICY memberships_governance_definer_select
   ON public.tenant_memberships
   FOR SELECT
   TO clasptek_governance_definer
-  USING (public.is_super_admin_in_tenant(tenant_id));
+  USING (
+    public.is_super_admin_in_tenant(tenant_id)
+    OR public._gov_auth_role() = 'service_role'
+  );
 
 DROP POLICY IF EXISTS memberships_governance_definer_update_invited ON public.tenant_memberships;
 CREATE POLICY memberships_governance_definer_update_invited
@@ -264,7 +315,7 @@ BEGIN
   END IF;
 
   IF CURRENT_USER = 'clasptek_governance_definer' THEN
-    IF auth.uid() IS NULL THEN
+    IF public._gov_auth_uid() IS NULL THEN
       RAISE EXCEPTION 'UNAUTHORIZED: Authenticated user context is required.'
         USING ERRCODE = '28000';
     END IF;
@@ -324,7 +375,7 @@ DECLARE
   v_inserted public.programmes%ROWTYPE;
 BEGIN
   -- 1. Explicit identity & target-tenant Super Admin authorization FIRST
-  v_actor_id := auth.uid();
+  v_actor_id := public._gov_auth_uid();
   IF v_actor_id IS NULL THEN
     RAISE EXCEPTION 'UNAUTHORIZED: Authentication required.'
       USING ERRCODE = '28000';
@@ -549,7 +600,10 @@ CREATE POLICY inv_dispatch_definer_select
   ON public.invitation_dispatch_reservations
   FOR SELECT
   TO clasptek_governance_definer
-  USING (public.is_super_admin_in_tenant(tenant_id));
+  USING (
+    (public.is_super_admin_in_tenant(tenant_id) AND actor_id = public._gov_auth_uid())
+    OR public._gov_auth_role() = 'service_role'
+  );
 
 DROP POLICY IF EXISTS inv_dispatch_definer_insert
   ON public.invitation_dispatch_reservations;
@@ -559,7 +613,7 @@ CREATE POLICY inv_dispatch_definer_insert
   TO clasptek_governance_definer
   WITH CHECK (
     public.is_super_admin_in_tenant(tenant_id)
-    AND actor_id = auth.uid()
+    AND actor_id = public._gov_auth_uid()
   );
 
 DROP POLICY IF EXISTS inv_dispatch_definer_update
@@ -569,14 +623,12 @@ CREATE POLICY inv_dispatch_definer_update
   FOR UPDATE
   TO clasptek_governance_definer
   USING (
-    public.is_super_admin_in_tenant(tenant_id)
-    AND actor_id = auth.uid()
-    AND status = 'RESERVED'
+    (public.is_super_admin_in_tenant(tenant_id) AND actor_id = public._gov_auth_uid() AND status = 'RESERVED')
+    OR (public._gov_auth_role() = 'service_role' AND status = 'RESERVED')
   )
   WITH CHECK (
-    public.is_super_admin_in_tenant(tenant_id)
-    AND actor_id = auth.uid()
-    AND status IN ('ACCEPTED', 'REJECTED', 'UNCERTAIN')
+    (public.is_super_admin_in_tenant(tenant_id) AND actor_id = public._gov_auth_uid() AND status IN ('ACCEPTED', 'REJECTED', 'UNCERTAIN'))
+    OR (public._gov_auth_role() = 'service_role' AND status IN ('ACCEPTED', 'REJECTED', 'UNCERTAIN'))
   );
 
 -- Defense-in-depth trigger enforcing immutability & server-controlled transitions
@@ -670,7 +722,7 @@ DECLARE
   v_retry_after INT;
   v_reservation_id UUID;
 BEGIN
-  v_actor_id := auth.uid();
+  v_actor_id := public._gov_auth_uid();
   IF v_actor_id IS NULL THEN
     RETURN pg_catalog.jsonb_build_object(
       'ok', FALSE,
@@ -860,9 +912,17 @@ GRANT EXECUTE ON FUNCTION public.reserve_invitation_dispatch(
   UUID, UUID, TEXT, INTEGER, INTEGER, INTEGER
 ) TO authenticated;
 
--- Atomic finalization RPC (SECURITY DEFINER, owned by clasptek_governance_definer)
+-- Remove prior 7-arg signature (which was executable by authenticated callers)
+DROP FUNCTION IF EXISTS public.finalize_invitation_dispatch(
+  UUID, UUID, TEXT, INTEGER, TEXT, TEXT, TEXT
+);
+
+-- Server-only atomic finalization RPC (SECURITY DEFINER, owned by clasptek_governance_definer)
+-- FR-07 Section 10: EXECUTE restricted strictly to service_role so authenticated callers
+-- CANNOT fabricate ACCEPTED / INVITATION_RESENT provider-delivery evidence via PostgREST.
 CREATE OR REPLACE FUNCTION public.finalize_invitation_dispatch(
   p_tenant_id UUID,
+  p_actor_id UUID,
   p_reservation_id UUID,
   p_outcome TEXT,
   p_provider_status INTEGER DEFAULT NULL,
@@ -876,22 +936,36 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public, auth
 AS $$
 DECLARE
-  v_actor_id UUID;
   v_now TIMESTAMPTZ := pg_catalog.now();
   v_outcome TEXT := pg_catalog.upper(pg_catalog.btrim(COALESCE(p_outcome, '')));
   v_res public.invitation_dispatch_reservations%ROWTYPE;
+  v_is_super_admin BOOLEAN := FALSE;
   v_audit_id TEXT;
   v_audit_action TEXT;
   v_audit_reason TEXT;
 BEGIN
-  v_actor_id := auth.uid();
-  IF v_actor_id IS NULL THEN
-    RAISE EXCEPTION 'UNAUTHORIZED: Authentication required.'
-      USING ERRCODE = '28000';
+  -- Defense-in-depth: finalization records a server-observed provider outcome only
+  IF COALESCE(public._gov_auth_role(), '') <> 'service_role' THEN
+    RAISE EXCEPTION 'FORBIDDEN: Only the trusted server dispatch handler (service_role) may finalize invitation outcomes.'
+      USING ERRCODE = '42501';
   END IF;
 
-  IF p_tenant_id IS NULL OR NOT public.is_super_admin_in_tenant(p_tenant_id) THEN
-    RAISE EXCEPTION 'FORBIDDEN: Super Admin authority required.'
+  IF p_tenant_id IS NULL OR p_actor_id IS NULL OR p_reservation_id IS NULL THEN
+    RAISE EXCEPTION 'VALIDATION_ERROR: Tenant ID, actor ID, and reservation ID are required.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.tenant_memberships tm
+    WHERE tm.tenant_id = p_tenant_id
+      AND tm.user_id = p_actor_id
+      AND tm.role = 'SUPER_ADMIN'
+      AND tm.status = 'active'
+  ) INTO v_is_super_admin;
+
+  IF NOT v_is_super_admin THEN
+    RAISE EXCEPTION 'FORBIDDEN: Actor is not an active Super Admin in the target tenant.'
       USING ERRCODE = '42501';
   END IF;
 
@@ -907,7 +981,7 @@ BEGIN
   FROM public.invitation_dispatch_reservations r
   WHERE r.id = p_reservation_id
     AND r.tenant_id = p_tenant_id
-    AND r.actor_id = v_actor_id;
+    AND r.actor_id = p_actor_id;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'RESERVATION_NOT_FOUND: Invitation dispatch reservation could not be located for this actor and tenant.'
@@ -935,14 +1009,14 @@ BEGIN
   FROM public.invitation_dispatch_reservations r
   WHERE r.id = p_reservation_id
     AND r.tenant_id = p_tenant_id
-    AND r.actor_id = v_actor_id
+    AND r.actor_id = p_actor_id
     AND r.status = 'RESERVED'
   FOR UPDATE;
 
   IF NOT FOUND THEN
     SELECT * INTO v_res
     FROM public.invitation_dispatch_reservations r
-    WHERE r.id = p_reservation_id AND r.tenant_id = p_tenant_id AND r.actor_id = v_actor_id;
+    WHERE r.id = p_reservation_id AND r.tenant_id = p_tenant_id AND r.actor_id = p_actor_id;
     IF FOUND AND v_res.status = v_outcome THEN
       RETURN pg_catalog.jsonb_build_object(
         'ok', TRUE,
@@ -1014,7 +1088,7 @@ BEGIN
       'errorCode', NULLIF(pg_catalog.btrim(COALESCE(p_error_code, '')), '')
     ),
     v_audit_reason,
-    v_actor_id,
+    p_actor_id,
     'Super Admin',
     'people_and_access',
     v_now
@@ -1031,16 +1105,16 @@ END;
 $$;
 
 ALTER FUNCTION public.finalize_invitation_dispatch(
-  UUID, UUID, TEXT, INTEGER, TEXT, TEXT, TEXT
+  UUID, UUID, UUID, TEXT, INTEGER, TEXT, TEXT, TEXT
 ) OWNER TO clasptek_governance_definer;
 
 REVOKE ALL ON FUNCTION public.finalize_invitation_dispatch(
-  UUID, UUID, TEXT, INTEGER, TEXT, TEXT, TEXT
+  UUID, UUID, UUID, TEXT, INTEGER, TEXT, TEXT, TEXT
 ) FROM PUBLIC, anon, authenticated, service_role;
 
 GRANT EXECUTE ON FUNCTION public.finalize_invitation_dispatch(
-  UUID, UUID, TEXT, INTEGER, TEXT, TEXT, TEXT
-) TO authenticated;
+  UUID, UUID, UUID, TEXT, INTEGER, TEXT, TEXT, TEXT
+) TO service_role;
 
 -- =============================================================================
 -- COMPONENT 4 — FAIL-CLOSED PROVISIONED USER ACTIVATION + AUDIT RPC (D-05-PRV)
@@ -1068,7 +1142,7 @@ DECLARE
   v_pers public.personnel%ROWTYPE;
   v_aud_id TEXT := pg_catalog.btrim(COALESCE(p_audit_id, ''));
 BEGIN
-  v_actor_id := auth.uid();
+  v_actor_id := public._gov_auth_uid();
   IF v_actor_id IS NULL THEN
     RAISE EXCEPTION 'UNAUTHORIZED: Authentication required.'
       USING ERRCODE = '28000';
@@ -1191,6 +1265,9 @@ REVOKE ALL ON FUNCTION public.activate_provisioned_user_with_audit(
 GRANT EXECUTE ON FUNCTION public.activate_provisioned_user_with_audit(
   UUID, UUID, TEXT, TEXT, TEXT
 ) TO authenticated;
+
+-- Immediately revoke temporary schema CREATE used solely for non-superuser OWNER TO transfer
+REVOKE CREATE ON SCHEMA public FROM clasptek_governance_definer;
 
 NOTIFY pgrst, 'reload schema';
 

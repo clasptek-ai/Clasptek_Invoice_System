@@ -452,84 +452,7 @@ function createTransactionalPgSimulator() {
         }
 
         if (fnName === 'finalize_invitation_dispatch') {
-          return withAdvisoryLock(async () => {
-            if (state.injectFinalizeFailure) {
-              return { data: null, error: state.injectFinalizeFailure };
-            }
-            if (!actorId || !isSuperAdminInTenant(actorId, params.p_tenant_id)) {
-              return { data: null, error: { code: '42501', message: 'FORBIDDEN' } };
-            }
-            const resRow = state.invitation_dispatch_reservations.find(
-              (r) =>
-                r.id === params.p_reservation_id &&
-                r.tenant_id === params.p_tenant_id &&
-                r.actor_id === actorId
-            );
-            if (!resRow) {
-              return { data: null, error: { code: 'P0002', message: 'RESERVATION_NOT_FOUND' } };
-            }
-            if (resRow.status !== 'RESERVED') {
-              if (resRow.status === params.p_outcome) {
-                return {
-                  data: {
-                    ok: true,
-                    reservation_id: resRow.id,
-                    status: resRow.status,
-                    audit_log_id: resRow.audit_log_id,
-                    idempotent_replay: true,
-                  },
-                  error: null,
-                };
-              }
-              return { data: null, error: { code: 'P0009', message: 'RESERVATION_ALREADY_FINALIZED' } };
-            }
-
-            const auditId = params.p_audit_id || `aud_inv_${resRow.id.replace(/-/g, '')}`;
-            const action =
-              params.p_outcome === 'ACCEPTED'
-                ? 'INVITATION_RESENT'
-                : params.p_outcome === 'UNCERTAIN'
-                  ? 'INVITATION_DISPATCH_UNCERTAIN'
-                  : 'INVITATION_DISPATCH_FAILED';
-
-            resRow.status = params.p_outcome;
-            resRow.provider_status = params.p_provider_status;
-            resRow.error_code = params.p_error_code;
-            resRow.audit_log_id = auditId;
-            resRow.finalized_at_ms = state.nowMs;
-
-            state.finance_audit_log.push({
-              id: auditId,
-              tenant_id: params.p_tenant_id,
-              action,
-              entity_type: 'user',
-              entity_id: resRow.target_user_id,
-              entity_name: resRow.target_email,
-              actor_id: actorId,
-              actor_role: 'Super Admin',
-              source: 'people_and_access',
-              reason: params.p_reason,
-              new_state: {
-                status: 'invited',
-                reservationId: resRow.id,
-                dispatchOutcome: params.p_outcome,
-                providerStatus: params.p_provider_status,
-                errorCode: params.p_error_code,
-              },
-              created_at: new Date(state.nowMs).toISOString(),
-            });
-
-            return {
-              data: {
-                ok: true,
-                reservation_id: resRow.id,
-                status: resRow.status,
-                audit_log_id: auditId,
-                idempotent_replay: false,
-              },
-              error: null,
-            };
-          });
+          return { data: null, error: { code: '42501', message: 'FORBIDDEN: authenticated callers may not call finalize_invitation_dispatch directly' } };
         }
 
         throw new Error(`Unsupported RPC in simulator: ${fnName}`);
@@ -567,6 +490,9 @@ async function main() {
     assert(execSql.includes('REVOKE INSERT ON TABLE public.programmes FROM PUBLIC, anon, authenticated;'), 'Direct programme INSERT must be revoked');
     assert(execSql.includes('REVOKE ALL PRIVILEGES') && execSql.includes('ON TABLE public.invitation_dispatch_reservations'), 'Direct reservation privileges must be revoked');
     assert(execSql.includes('RESERVED_AUDIT_ACTION'), 'Reserved audit action trigger must exist');
+    assert(execSql.includes("CURRENT_USER IN ('authenticated', 'anon', 'service_role')"), 'Reserved audit trigger must block service_role forgery');
+    assert(execSql.includes("pg_has_role(CURRENT_USER, 'clasptek_governance_definer', 'SET')"), 'PG16/17 CREATEROLE SET option check required');
+    assert(execSql.includes('TO service_role;') && execSql.includes('finalize_invitation_dispatch'), 'finalize_invitation_dispatch must be service_role-only');
     assert(execSql.includes('CREATE OR REPLACE FUNCTION public.create_programme_with_audit('));
     assert(execSql.includes('CREATE OR REPLACE FUNCTION public.activate_provisioned_user_with_audit('));
     for (const examTerm of ['exam_score', 'pass_mark', 'grade_scale', 'assessment_weight']) {
@@ -870,6 +796,28 @@ async function main() {
                     },
                   },
                 },
+                rpc: async (fnName, params) => {
+                  assert.strictEqual(fnName, 'finalize_invitation_dispatch');
+                  const resRow = sim.state.invitation_dispatch_reservations.find(
+                    (r) => r.id === params.p_reservation_id && r.tenant_id === params.p_tenant_id && r.actor_id === params.p_actor_id
+                  );
+                  if (!resRow) return { data: null, error: { code: 'P0002', message: 'RESERVATION_NOT_FOUND' } };
+                  const auditId = `aud_inv_${resRow.id.replace(/-/g, '')}`;
+                  resRow.status = params.p_outcome;
+                  resRow.provider_status = params.p_provider_status;
+                  resRow.error_code = params.p_error_code;
+                  resRow.audit_log_id = auditId;
+                  resRow.finalized_at_ms = sim.state.nowMs;
+                  sim.state.finance_audit_log.push({
+                    id: auditId,
+                    tenant_id: params.p_tenant_id,
+                    action: params.p_outcome === 'ACCEPTED' ? 'INVITATION_RESENT' : params.p_outcome === 'UNCERTAIN' ? 'INVITATION_DISPATCH_UNCERTAIN' : 'INVITATION_DISPATCH_FAILED',
+                    entity_type: 'user',
+                    entity_id: resRow.target_user_id,
+                    actor_id: params.p_actor_id,
+                  });
+                  return { data: { ok: true, reservation_id: resRow.id, status: params.p_outcome, audit_log_id: auditId }, error: null };
+                },
               }),
             },
             '@/lib/finance/queries': { recordFinanceAuditLog: async () => {} },
@@ -933,6 +881,18 @@ async function main() {
                       },
                     },
                   },
+                  rpc: async (fnName, params) => {
+                    assert.strictEqual(fnName, 'finalize_invitation_dispatch');
+                    const resRow = sim.state.invitation_dispatch_reservations.find(
+                      (r) => r.id === params.p_reservation_id && r.tenant_id === params.p_tenant_id && r.actor_id === params.p_actor_id
+                    );
+                    if (!resRow) return { data: null, error: { code: 'P0002', message: 'RESERVATION_NOT_FOUND' } };
+                    const auditId = `aud_inv_${resRow.id.replace(/-/g, '')}`;
+                    resRow.status = params.p_outcome;
+                    resRow.audit_log_id = auditId;
+                    sim.state.finance_audit_log.push({ id: auditId, tenant_id: params.p_tenant_id, action: 'INVITATION_RESENT', actor_id: params.p_actor_id });
+                    return { data: { ok: true, reservation_id: resRow.id, status: params.p_outcome, audit_log_id: auditId }, error: null };
+                  },
                 }),
               },
               '@/lib/finance/queries': { recordFinanceAuditLog: async () => {} },
@@ -983,6 +943,20 @@ async function main() {
                   },
                   inviteUserByEmail: (...args) => inviteBehavior(...args),
                 },
+              },
+              rpc: async (fnName, params) => {
+                assert.strictEqual(fnName, 'finalize_invitation_dispatch');
+                if (sim.state.injectFinalizeFailure) return { data: null, error: sim.state.injectFinalizeFailure };
+                const resRow = sim.state.invitation_dispatch_reservations.find(
+                  (r) => r.id === params.p_reservation_id && r.tenant_id === params.p_tenant_id && r.actor_id === params.p_actor_id
+                );
+                if (!resRow) return { data: null, error: { code: 'P0002', message: 'RESERVATION_NOT_FOUND' } };
+                const auditId = `aud_inv_${resRow.id.replace(/-/g, '')}`;
+                const action = params.p_outcome === 'ACCEPTED' ? 'INVITATION_RESENT' : params.p_outcome === 'UNCERTAIN' ? 'INVITATION_DISPATCH_UNCERTAIN' : 'INVITATION_DISPATCH_FAILED';
+                resRow.status = params.p_outcome;
+                resRow.audit_log_id = auditId;
+                sim.state.finance_audit_log.push({ id: auditId, tenant_id: params.p_tenant_id, action, actor_id: params.p_actor_id });
+                return { data: { ok: true, reservation_id: resRow.id, status: params.p_outcome, audit_log_id: auditId }, error: null };
               },
             }),
           },

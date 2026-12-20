@@ -1175,12 +1175,12 @@ export async function resendUserInvitation(
   targetUserId: string,
   reason?: string
 ): Promise<ResendInvitationResult> {
-  if (!tenantId || !targetUserId) {
+  if (!tenantId || !targetUserId || !actor?.id) {
     return {
       success: false,
       status: 400,
       code: 'INVALID_REQUEST',
-      error: 'Organization context and target user are required.',
+      error: 'Organization context, actor identity, and target user are required.',
       invitationDispatched: false,
     };
   }
@@ -1427,8 +1427,11 @@ export async function resendUserInvitation(
 
   let finalizationFailed = false;
   try {
-    const { data: finData, error: finErr } = await supabase.rpc('finalize_invitation_dispatch', {
+    // FR-07 Section 10: Finalization records a server-observed provider outcome and
+    // is EXECUTE-granted strictly to service_role (never authenticated callers).
+    const { data: finData, error: finErr } = await serviceClient.rpc('finalize_invitation_dispatch', {
       p_tenant_id: tenantId,
+      p_actor_id: actor.id,
       p_reservation_id: reservationId,
       p_outcome: dispatch.outcome,
       p_provider_status: dispatch.providerStatus ?? null,

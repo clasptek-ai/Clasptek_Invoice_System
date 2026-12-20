@@ -183,17 +183,7 @@ async function main() {
           if (fn === 'reserve_invitation_dispatch') {
             return { data: { ok: true, http_status: 200, reservation_id: `res_${params.p_target_user_id}` }, error: null };
           }
-          if (fn === 'finalize_invitation_dispatch') {
-            const action =
-              params.p_outcome === 'ACCEPTED'
-                ? 'INVITATION_RESENT'
-                : params.p_outcome === 'UNCERTAIN'
-                  ? 'INVITATION_DISPATCH_UNCERTAIN'
-                  : 'INVITATION_DISPATCH_FAILED';
-            audits.push({ action, outcome: params.p_outcome, reservation_id: params.p_reservation_id });
-            return { data: { ok: true, reservation_id: params.p_reservation_id, status: params.p_outcome, audit_log_id: 'aud_1' }, error: null };
-          }
-          throw new Error(`Unexpected rpc: ${fn}`);
+          throw new Error(`Caller client must NOT invoke ${fn}`);
         },
       }),
       createSupabaseServiceClient: () => ({
@@ -205,6 +195,20 @@ async function main() {
               return providerResult;
             },
           },
+        },
+        rpc: async (fn, params) => {
+          if (fn === 'finalize_invitation_dispatch') {
+            assert.strictEqual(params.p_actor_id, 'admin-1', 'Server-only finalize must bind verified actor_id');
+            const action =
+              params.p_outcome === 'ACCEPTED'
+                ? 'INVITATION_RESENT'
+                : params.p_outcome === 'UNCERTAIN'
+                  ? 'INVITATION_DISPATCH_UNCERTAIN'
+                  : 'INVITATION_DISPATCH_FAILED';
+            audits.push({ action, outcome: params.p_outcome, reservation_id: params.p_reservation_id });
+            return { data: { ok: true, reservation_id: params.p_reservation_id, status: params.p_outcome, audit_log_id: 'aud_1' }, error: null };
+          }
+          throw new Error(`Unexpected service rpc: ${fn}`);
         },
       }),
     });
