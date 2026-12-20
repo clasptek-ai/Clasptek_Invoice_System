@@ -933,10 +933,11 @@ async function runAsyncTest(name, fn) {
     });
   });
 
-  await runAsyncTest('4.16: Direct call to createOrValidateGoogleMeet cannot bypass global denial in production (PROVIDER_UNSUPPORTED 400)', async () => {
+  await runAsyncTest('4.16: Direct call to createOrValidateGoogleMeet denies automated Calendar generation when disabled in production, while allowing verified custom Meet URLs without Calendar API calls', async () => {
     await withIsolatedEnvAsync({
       VERCEL_ENV: 'production',
-      NODE_ENV: 'production'
+      NODE_ENV: 'production',
+      GOOGLE_CALENDAR_INTEGRATION_ENABLED: undefined,
     }, async () => {
       let calendarNetworkCalls = 0;
       const origOAuthHttpsRequest = oauthConfig.httpsRequest;
@@ -946,14 +947,14 @@ async function runAsyncTest(name, fn) {
       };
 
       try {
+        // Path B (automated Google Calendar generation) MUST fail closed when flag is unset/disabled
         await assert.rejects(
           async () => {
             await googleMeetMod.createOrValidateGoogleMeet({
               tenantId: 'tenant_bypass',
-              title: 'Bypass Attempt',
+              title: 'Automated Generation Bypass Attempt',
               scheduledStart: '2026-10-15T15:00:00Z',
               scheduledEnd: '2026-10-15T16:00:00Z',
-              customGoogleMeetUrl: 'https://meet.google.com/abc-defg-hij'
             });
           },
           (err) => {
@@ -962,6 +963,17 @@ async function runAsyncTest(name, fn) {
             return true;
           }
         );
+
+        // Path A (manually supplied verified Google Meet link) succeeds with ZERO Calendar API calls
+        const manual = await googleMeetMod.createOrValidateGoogleMeet({
+          tenantId: 'tenant_manual',
+          title: 'Verified Custom URL',
+          scheduledStart: '2026-10-15T15:00:00Z',
+          scheduledEnd: '2026-10-15T16:00:00Z',
+          customGoogleMeetUrl: 'https://meet.google.com/abc-defg-hij',
+        });
+        assert.strictEqual(manual.createdVia, 'CUSTOM_VERIFIED_URL');
+        assert.strictEqual(manual.meetUrl, 'https://meet.google.com/abc-defg-hij');
         assert.strictEqual(calendarNetworkCalls, 0);
       } finally {
         oauthConfig.httpsRequest = origOAuthHttpsRequest;

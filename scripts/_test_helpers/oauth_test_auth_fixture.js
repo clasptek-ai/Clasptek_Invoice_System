@@ -103,9 +103,22 @@ function installOAuthTestAuthFixture(oauthConfig) {
     if (url.includes('/rest/v1/tenant_memberships')) {
       const expectedServiceKey =
         process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || '';
+      const makeRangeHeaders = (rows, overrides) => {
+        const hasOverride = overrides && Object.keys(overrides).some((k) => k.toLowerCase() === 'content-range');
+        if (hasOverride) return { ...overrides };
+        const count = Array.isArray(rows) ? rows.length : 0;
+        return {
+          'content-range': count > 0 ? `0-${count - 1}/${count}` : '*/0',
+          ...(overrides || {}),
+        };
+      };
       const entryByToken = tokenDirectory.get(bearer);
       if (entryByToken) {
-        return { status: 200, headers: entryByToken.responseHeaders || {}, body: entryByToken.memberships };
+        return {
+          status: 200,
+          headers: makeRangeHeaders(entryByToken.memberships, entryByToken.responseHeaders),
+          body: entryByToken.memberships,
+        };
       }
       if (!expectedServiceKey || bearer !== expectedServiceKey) {
         return { status: 401, headers: {}, body: { message: 'Unauthorized service query' } };
@@ -114,10 +127,11 @@ function installOAuthTestAuthFixture(oauthConfig) {
       const userFilter = u.searchParams.get('user_id') || '';
       const uid = userFilter.startsWith('eq.') ? userFilter.slice(3) : '';
       const rec = userMemberships.get(uid);
+      const rows = rec?.rows || [];
       return {
         status: 200,
-        headers: rec?.responseHeaders || {},
-        body: rec?.rows || [],
+        headers: makeRangeHeaders(rows, rec?.responseHeaders),
+        body: rows,
       };
     }
 

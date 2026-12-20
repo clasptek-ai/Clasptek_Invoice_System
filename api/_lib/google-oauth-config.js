@@ -1025,27 +1025,39 @@ function collectExplicitTenantSelectors(req) {
 }
 
 function isMembershipResultComplete(headers, returnedCount) {
-  if (returnedCount >= MEMBERSHIP_FETCH_LIMIT) {
+  if (!Number.isInteger(returnedCount) || returnedCount < 0 || returnedCount >= MEMBERSHIP_FETCH_LIMIT) {
     return false;
   }
-  if (headers && typeof headers === 'object') {
-    let contentRange = '';
-    for (const [k, v] of Object.entries(headers)) {
-      if (k.toLowerCase() === 'content-range' && typeof v === 'string') {
-        contentRange = v.trim();
-        break;
-      }
+  if (!headers || typeof headers !== 'object') {
+    return false;
+  }
+  let contentRange = '';
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'content-range' && typeof v === 'string') {
+      contentRange = v.trim();
+      break;
     }
-    if (contentRange) {
-      // Expected format e.g. "0-1/2" or "*/0"
-      const match = contentRange.match(/\/(\d+)$/);
-      if (match) {
-        const total = Number(match[1]);
-        if (Number.isFinite(total) && total > returnedCount) {
-          return false;
-        }
-      }
+  }
+  // Fail closed when Content-Range is missing, malformed, or reports an unknown total (e.g. "0-0/*" or "*/\*").
+  if (!contentRange) {
+    return false;
+  }
+  const match = contentRange.match(/^(?:(\d+)-(\d+)|\*)\/(\d+)$/);
+  if (!match) {
+    return false;
+  }
+  const total = Number(match[3]);
+  if (!Number.isInteger(total) || total !== returnedCount) {
+    return false;
+  }
+  if (match[1] !== undefined && match[2] !== undefined) {
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    if (start !== 0 || end !== returnedCount - 1) {
+      return false;
     }
+  } else if (returnedCount !== 0) {
+    return false;
   }
   return true;
 }

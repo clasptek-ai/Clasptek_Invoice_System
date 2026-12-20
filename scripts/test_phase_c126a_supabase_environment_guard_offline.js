@@ -314,7 +314,18 @@ const calendarStatusRoute = loadTs('app/api/meetings/calendar-status/route.ts');
 
   await runTestAsync('3.4: createOrValidateGoogleMeet translates guard error into DATABASE_CONFIGURATION_ERROR (500), not PROVIDER_UNSUPPORTED (400)', async () => {
     const origFn = oauthConfig.getTenantCentralDriveConnection;
+    const saved = {
+      VERCEL_ENV: process.env.VERCEL_ENV,
+      CLASPTEK_ENV: process.env.CLASPTEK_ENV,
+      GOOGLE_CALENDAR_INTEGRATION_ENABLED: process.env.GOOGLE_CALENDAR_INTEGRATION_ENABLED,
+    };
     try {
+      // Enable verified Production Calendar gate so Path B reaches getTenantCentralDriveConnection()
+      // and verifies that Supabase guard errors translate to DATABASE_CONFIGURATION_ERROR (500).
+      process.env.VERCEL_ENV = 'production';
+      delete process.env.CLASPTEK_ENV;
+      process.env.GOOGLE_CALENDAR_INTEGRATION_ENABLED = 'true';
+
       oauthConfig.getTenantCentralDriveConnection = async () => {
         throw new Error('SUPABASE_QUARANTINE_VIOLATION: SUPABASE_URL points to the production project in a Preview environment.');
       };
@@ -333,6 +344,10 @@ const calendarStatusRoute = loadTs('app/api/meetings/calendar-status/route.ts');
       assert(err.message.includes('Database connection blocked by security guard'));
     } finally {
       oauthConfig.getTenantCentralDriveConnection = origFn;
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 

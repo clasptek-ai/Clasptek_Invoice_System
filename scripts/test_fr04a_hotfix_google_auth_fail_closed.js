@@ -274,15 +274,42 @@ async function main() {
       assert.strictEqual(dupRes.authenticated, false);
       assert.strictEqual(dupRes.error, 'AMBIGUOUS_MEMBERSHIP');
 
-      // Pagination truncation detected via Content-Range header (MEMBERSHIP_RESULT_INCOMPLETE)
-      const truncTok = fixture.issueFixtureJwt({
+      // Pagination truncation AND missing/unknown/malformed Content-Range fail closed (MEMBERSHIP_RESULT_INCOMPLETE)
+      for (const badHeaders of [
+        { 'content-range': '0-0/2' },
+        { 'content-range': '0-0/*' },
+        { 'content-range': '1-1/2' },
+        { 'content-range': '' },
+        { 'content-range': 'invalid' },
+      ]) {
+        const truncTok = fixture.issueFixtureJwt({
+          id: uSeq(n++),
+          memberships: [{ tenant_id: '11111111-1111-4111-8111-111111111111', role: 'SUPER_ADMIN', status: 'active' }],
+          responseHeaders: badHeaders,
+        });
+        const truncRes = await oauthConfig.authenticateCaller({ headers: { Authorization: `Bearer ${truncTok}` } });
+        assert.strictEqual(truncRes.authenticated, false, `Headers ${JSON.stringify(badHeaders)} must fail closed`);
+        assert.strictEqual(truncRes.error, 'MEMBERSHIP_RESULT_INCOMPLETE');
+      }
+
+      // Completely absent Content-Range header (bypassing fixture default) fails closed
+      const noHeaderTok = fixture.issueFixtureJwt({
         id: uSeq(n++),
         memberships: [{ tenant_id: '11111111-1111-4111-8111-111111111111', role: 'SUPER_ADMIN', status: 'active' }],
-        responseHeaders: { 'content-range': '0-0/2' },
       });
-      const truncRes = await oauthConfig.authenticateCaller({ headers: { Authorization: `Bearer ${truncTok}` } });
-      assert.strictEqual(truncRes.authenticated, false);
-      assert.strictEqual(truncRes.error, 'MEMBERSHIP_RESULT_INCOMPLETE');
+      oauthConfig.setTestAuthHttpsInterceptor(async (url) => {
+        if (url.includes('/auth/v1/user')) {
+          return { status: 200, headers: {}, body: { id: '99999999-0000-4000-8000-000000000001' } };
+        }
+        return {
+          status: 200,
+          headers: {},
+          body: [{ tenant_id: '11111111-1111-4111-8111-111111111111', role: 'SUPER_ADMIN', status: 'active' }],
+        };
+      });
+      const noHeaderRes = await oauthConfig.authenticateCaller({ headers: { Authorization: `Bearer ${noHeaderTok}` } });
+      assert.strictEqual(noHeaderRes.authenticated, false);
+      assert.strictEqual(noHeaderRes.error, 'MEMBERSHIP_RESULT_INCOMPLETE');
     } finally {
       fixture.teardown();
     }
