@@ -50,6 +50,8 @@ net.Socket.prototype.connect = function () {
 tls.connect = () => socketBlocked('tls.connect');
 
 const repoRoot = path.join(__dirname, '..');
+process.env.NODE_ENV = 'test';
+process.env.CLASPTEK_TEST_MODE = 'true';
 const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
 
 let totalTests = 0;
@@ -175,19 +177,55 @@ console.log('\n=== Clasptek Phase C124: Meetings Schedule UX & Calendar Remediat
   // ===========================================================================
   // 2. Missing Calendar connection prevents invalid automatic Google Meet creation
   // ===========================================================================
-  await runAsyncTest('2.1: Server-side createOrValidateGoogleMeet fails closed with PROVIDER_UNSUPPORTED when disconnected', async () => {
+  await runAsyncTest('2.1: Server-side createOrValidateGoogleMeet fails closed with PROVIDER_UNSUPPORTED when disabled or disconnected', async () => {
+    const prevVercelEnv = process.env.VERCEL_ENV;
+    const prevClasptekEnv = process.env.CLASPTEK_ENV;
+    const prevStagingFlag = process.env.STAGING_GOOGLE_CALENDAR_ENABLED;
     try {
-      await googleMeetMod.createOrValidateGoogleMeet({
-        tenantId: 'unconnected-tenant-uuid',
-        title: 'Cloud Computing Seminar',
-        scheduledStart: new Date().toISOString(),
-        scheduledEnd: new Date(Date.now() + 3600000).toISOString(),
-      });
-      assert.fail('Must fail closed without Calendar connection');
-    } catch (err) {
-      assert.strictEqual(err.code, 'PROVIDER_UNSUPPORTED');
-      assert.strictEqual(err.statusCode, 400);
-      assert.ok(err.message.includes('Google Meet is not configured for this organization'));
+      // (a) Default (flag disabled): fails closed at the C240AY/C240BA deployment feature-flag gate
+      delete process.env.VERCEL_ENV;
+      delete process.env.CLASPTEK_ENV;
+      delete process.env.STAGING_GOOGLE_CALENDAR_ENABLED;
+      try {
+        await googleMeetMod.createOrValidateGoogleMeet({
+          tenantId: 'unconnected-tenant-uuid',
+          title: 'Cloud Computing Seminar',
+          scheduledStart: new Date().toISOString(),
+          scheduledEnd: new Date(Date.now() + 3600000).toISOString(),
+        });
+        assert.fail('Must fail closed when Calendar integration flag is disabled');
+      } catch (err) {
+        assert.strictEqual(err.code, 'PROVIDER_UNSUPPORTED');
+        assert.strictEqual(err.statusCode, 400);
+        assert.ok(
+          err.message.includes('Google Meet automated conference creation is not enabled'),
+          `Unexpected disabled-gate message: ${err.message}`
+        );
+      }
+
+      // (b) Staging flag enabled, tenant disconnected: fails closed at tenant connection check
+      process.env.VERCEL_ENV = 'preview';
+      process.env.STAGING_GOOGLE_CALENDAR_ENABLED = 'true';
+      try {
+        await googleMeetMod.createOrValidateGoogleMeet({
+          tenantId: 'unconnected-tenant-uuid',
+          title: 'Cloud Computing Seminar',
+          scheduledStart: new Date().toISOString(),
+          scheduledEnd: new Date(Date.now() + 3600000).toISOString(),
+        });
+        assert.fail('Must fail closed without Calendar connection');
+      } catch (err) {
+        assert.strictEqual(err.code, 'PROVIDER_UNSUPPORTED');
+        assert.strictEqual(err.statusCode, 400);
+        assert.ok(
+          err.message.includes('Google Meet is not configured for this organization'),
+          `Unexpected disconnected-tenant message: ${err.message}`
+        );
+      }
+    } finally {
+      if (prevVercelEnv === undefined) delete process.env.VERCEL_ENV; else process.env.VERCEL_ENV = prevVercelEnv;
+      if (prevClasptekEnv === undefined) delete process.env.CLASPTEK_ENV; else process.env.CLASPTEK_ENV = prevClasptekEnv;
+      if (prevStagingFlag === undefined) delete process.env.STAGING_GOOGLE_CALENDAR_ENABLED; else process.env.STAGING_GOOGLE_CALENDAR_ENABLED = prevStagingFlag;
     }
   });
 
@@ -247,31 +285,50 @@ console.log('\n=== Clasptek Phase C124: Meetings Schedule UX & Calendar Remediat
     assert.strictEqual(extractSupabaseTokenFromCookies('other_cookie=xyz'), null);
   });
 
-  await runAsyncTest('4.2: authenticateCaller accepts Bearer token or Supabase cookie token', async () => {
+  await runAsyncTest('4.2: authenticateCaller accepts Bearer token or Supabase cookie token via verified auth transport', async () => {
     const { authenticateCaller } = googleConfig;
+    const { installOAuthTestAuthFixture } = require('./_test_helpers/oauth_test_auth_fixture');
+    const authFixture = installOAuthTestAuthFixture(googleConfig);
+    try {
+      const validFixtureJwt = authFixture.issueFixtureJwt({
+        id: '00000000-0000-4000-8000-000000000301',
+        email: 'admin@clasptek.org',
+        tenantId: 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
+        role: 'SUPER_ADMIN',
+      });
 
-    // Test with Bearer token
-    const reqWithBearer = {
-      headers: { authorization: 'Bearer test_valid_jwt' }
-    };
-    const resBearer = await authenticateCaller(reqWithBearer);
-    assert.strictEqual(resBearer.authenticated, true);
-    assert.strictEqual(resBearer.user.email, 'admin@clasptek.org');
+      // Test with Bearer token
+      const reqWithBearer = {
+        headers: { authorization: `Bearer ${validFixtureJwt}` }
+      };
+      const resBearer = await authenticateCaller(reqWithBearer);
+      assert.strictEqual(resBearer.authenticated, true);
+      assert.strictEqual(resBearer.user.email, 'admin@clasptek.org');
 
-    // Test with mock token via cookie
-    const cookiePayload = JSON.stringify(['test_valid_jwt', 'refresh']);
-    const reqWithCookie = {
-      headers: { cookie: `sb-test-auth-token=${encodeURIComponent(cookiePayload)}` }
-    };
-    const resCookie = await authenticateCaller(reqWithCookie);
-    assert.strictEqual(resCookie.authenticated, true);
-    assert.strictEqual(resCookie.user.email, 'admin@clasptek.org');
+      // Test with fixture JWT via cookie
+      const cookiePayload = JSON.stringify([validFixtureJwt, 'refresh']);
+      const reqWithCookie = {
+        headers: { cookie: `sb-test-auth-token=${encodeURIComponent(cookiePayload)}` }
+      };
+      const resCookie = await authenticateCaller(reqWithCookie);
+      assert.strictEqual(resCookie.authenticated, true);
+      assert.strictEqual(resCookie.user.email, 'admin@clasptek.org');
 
-    // Test unauthenticated request
-    const reqUnauth = { headers: {} };
-    const resUnauth = await authenticateCaller(reqUnauth);
-    assert.strictEqual(resUnauth.authenticated, false);
-    assert.strictEqual(resUnauth.error, 'MISSING_TOKEN');
+      // Legacy mock token must be rejected fail-closed
+      const resLegacyMock = await authenticateCaller({
+        headers: { authorization: 'Bearer test_valid_jwt' }
+      });
+      assert.strictEqual(resLegacyMock.authenticated, false);
+      assert.strictEqual(resLegacyMock.error, 'INVALID_TOKEN');
+
+      // Test unauthenticated request
+      const reqUnauth = { headers: {} };
+      const resUnauth = await authenticateCaller(reqUnauth);
+      assert.strictEqual(resUnauth.authenticated, false);
+      assert.strictEqual(resUnauth.error, 'MISSING_TOKEN');
+    } finally {
+      authFixture.teardown();
+    }
   });
 
   runSyncTest('4.3: Frontend displays actionable session message on 401 without bypassing auth', () => {

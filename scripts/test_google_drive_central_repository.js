@@ -77,6 +77,9 @@ async function runCentralRepositoryCertification() {
   console.log('================================================================================\n');
 
   const oauthConfig = require('../api/_lib/google-oauth-config');
+  const { installOAuthTestAuthFixture } = require('./_test_helpers/oauth_test_auth_fixture');
+  const authFixture = installOAuthTestAuthFixture(oauthConfig);
+  const authHeaderFor = (opts) => ({ authorization: `Bearer ${authFixture.issueFixtureJwt(opts)}` });
   const authHandler = require('../api/auth/google/auth');
   const uploadRecordingHandler = require('../legacy/meetings/upload-recording');
   const verifyRepoHandler = (req, res) => {
@@ -139,18 +142,19 @@ async function runCentralRepositoryCertification() {
     const req = {
       method: 'POST',
       url: '/api/auth/google/start',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000201',
+          email: 'student@clasptek.org',
+          role: 'STUDENT',
+          tenantId: 'cccccccc-3333-4333-8333-ccccccccccc3',
+        }),
+      },
       body: {
         connectionType: 'TENANT_CENTRAL',
         redirectTarget: '/#meetings'
       },
-      // In test mode: simulate authenticated non-admin user
-      __testUser: {
-        id: 'usr_student_01',
-        email: 'student@clasptek.org',
-        role: 'student',
-        tenantId: 'tenant-cert-test'
-      }
     };
     const res = createMockResponse();
     await startHandler(req, res);
@@ -163,17 +167,19 @@ async function runCentralRepositoryCertification() {
     const req = {
       method: 'POST',
       url: '/api/auth/google/start',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000202',
+          email: 'admin@clasptek.org',
+          role: 'SUPER_ADMIN',
+          tenantId: 'cccccccc-3333-4333-8333-ccccccccccc3',
+        }),
+      },
       body: {
         connectionType: 'TENANT_CENTRAL',
         redirectTarget: '/#meetings'
       },
-      __testUser: {
-        id: 'usr_admin_01',
-        email: 'admin@clasptek.org',
-        role: 'super_admin',
-        tenantId: 'tenant-cert-test'
-      }
     };
     const res = createMockResponse();
     await startHandler(req, res);
@@ -492,7 +498,6 @@ async function runCentralRepositoryCertification() {
       method: 'POST',
       url: '/api/auth/google/verify-repository',
       headers: {},
-      __testUnauthenticated: true
     };
     const res = createMockResponse();
     await verifyRepoHandler(req, res);
@@ -503,13 +508,15 @@ async function runCentralRepositoryCertification() {
     const req = {
       method: 'POST',
       url: '/api/auth/google/verify-repository',
-      headers: { 'content-type': 'application/json' },
-      __testUser: {
-        id: 'usr_fac_01',
-        email: 'fac@clasptek.org',
-        role: 'facilitator',
-        tenantId: 'tenant-cert-test'
-      }
+      headers: {
+        'content-type': 'application/json',
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000203',
+          email: 'fac@clasptek.org',
+          role: 'FACILITATOR',
+          tenantId: 'cccccccc-3333-4333-8333-ccccccccccc3',
+        }),
+      },
     };
     const res = createMockResponse();
     await verifyRepoHandler(req, res);
@@ -519,7 +526,7 @@ async function runCentralRepositoryCertification() {
   });
 
   await runAsyncTest('5.3: verify-repository succeeds for Admin and updates lastVerifiedAt', async () => {
-    const tenantId = 'tenant_admin_verify_test';
+    const tenantId = 'dddddddd-4444-4444-8444-ddddddddddd4';
     // Bootstrap central connection
     await oauthConfig.upsertGoogleDriveConnection({
       tenantId,
@@ -538,13 +545,15 @@ async function runCentralRepositoryCertification() {
     const req = {
       method: 'POST',
       url: '/api/auth/google/verify-repository',
-      headers: { 'content-type': 'application/json' },
-      __testUser: {
-        id: 'usr_admin_02',
-        email: 'admin@clasptek.org',
-        role: 'admin',
-        tenantId
-      }
+      headers: {
+        'content-type': 'application/json',
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000204',
+          email: 'admin@clasptek.org',
+          role: 'SUPER_ADMIN',
+          tenantId,
+        }),
+      },
     };
     const res = createMockResponse();
     await verifyRepoHandler(req, res);
@@ -558,8 +567,8 @@ async function runCentralRepositoryCertification() {
   // --- SECTION 6: Meeting Recording Upload & Tenant Isolation ---
   console.log('\n--- SECTION 6: Meeting Recording Upload & Tenant Isolation ---');
 
-  const testTenantA = 'tenant_recording_test_A';
-  const testTenantB = 'tenant_recording_test_B';
+  const testTenantA = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1';
+  const testTenantB = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbb2';
   const testMeetingIdA = 'mtg_rec_cert_test_A';
 
   // Seed meeting in memory store
@@ -591,7 +600,6 @@ async function runCentralRepositoryCertification() {
       method: 'POST',
       url: '/api/meetings/upload-recording',
       headers: {},
-      __testUnauthenticated: true
     };
     const res = createMockResponse();
     await uploadRecordingHandler(req, res);
@@ -613,15 +621,15 @@ async function runCentralRepositoryCertification() {
       url: '/api/meetings/upload-recording',
       headers: {
         'content-type': `multipart/form-data; boundary=${boundary}`,
-        'content-length': String(bodyBuffer.length)
+        'content-length': String(bodyBuffer.length),
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000205',
+          email: 'intruder@tenant-b.org',
+          role: 'SUPER_ADMIN',
+          tenantId: testTenantB,
+        }),
       },
       __testBodyBuffer: bodyBuffer,
-      __testUser: {
-        id: 'usr_tenant_b_user',
-        email: 'intruder@tenant-b.org',
-        role: 'super_admin',
-        tenantId: testTenantB // Cross-tenant violation
-      }
     };
     const res = createMockResponse();
     await uploadRecordingHandler(req, res);
@@ -633,7 +641,7 @@ async function runCentralRepositoryCertification() {
     const testMeetingNoConn = 'mtg_no_conn_test';
     oauthConfig.seedTestMeeting({
       id: testMeetingNoConn,
-      tenantId: 'tenant_with_no_gdrive',
+      tenantId: 'eeeeeeee-5555-4555-8555-eeeeeeeeeee5',
       title: 'Session Without GDrive',
       status: 'ENDED'
     });
@@ -652,15 +660,15 @@ async function runCentralRepositoryCertification() {
       url: '/api/meetings/upload-recording',
       headers: {
         'content-type': `multipart/form-data; boundary=${boundary}`,
-        'content-length': String(bodyBuffer.length)
+        'content-length': String(bodyBuffer.length),
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000206',
+          email: 'user@noconn.org',
+          role: 'SUPER_ADMIN',
+          tenantId: 'eeeeeeee-5555-4555-8555-eeeeeeeeeee5',
+        }),
       },
       __testBodyBuffer: bodyBuffer,
-      __testUser: {
-        id: 'usr_no_conn',
-        email: 'user@noconn.org',
-        role: 'admin',
-        tenantId: 'tenant_with_no_gdrive'
-      }
     };
     const res = createMockResponse();
     await uploadRecordingHandler(req, res);
@@ -699,15 +707,15 @@ async function runCentralRepositoryCertification() {
       url: '/api/meetings/upload-recording',
       headers: {
         'content-type': `multipart/form-data; boundary=${boundary}`,
-        'content-length': String(bodyBuffer.length)
+        'content-length': String(bodyBuffer.length),
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000207',
+          email: 'admin@tenant-a.org',
+          role: 'SUPER_ADMIN',
+          tenantId: testTenantA,
+        }),
       },
       __testBodyBuffer: bodyBuffer,
-      __testUser: {
-        id: 'usr_tenant_a_user',
-        email: 'admin@tenant-a.org',
-        role: 'admin',
-        tenantId: testTenantA
-      }
     };
     const res = createMockResponse();
     await uploadRecordingHandler(req, res);
@@ -738,15 +746,15 @@ async function runCentralRepositoryCertification() {
       url: '/api/meetings/upload-recording',
       headers: {
         'content-type': `multipart/form-data; boundary=${boundary}`,
-        'content-length': String(bodyBuffer.length)
+        'content-length': String(bodyBuffer.length),
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000207',
+          email: 'admin@tenant-a.org',
+          role: 'SUPER_ADMIN',
+          tenantId: testTenantA,
+        }),
       },
       __testBodyBuffer: bodyBuffer,
-      __testUser: {
-        id: 'usr_tenant_a_user',
-        email: 'admin@tenant-a.org',
-        role: 'admin',
-        tenantId: testTenantA
-      }
     };
     const res = createMockResponse();
     await uploadRecordingHandler(req, res);
@@ -774,13 +782,14 @@ async function runCentralRepositoryCertification() {
     const req = {
       method: 'GET',
       url: `/api/auth/google/status?type=TENANT_CENTRAL&tenantId=${testTenantA}`,
-      headers: {},
-      __testUser: {
-        id: 'usr_tenant_a_user',
-        email: 'admin@tenant-a.org',
-        role: 'admin',
-        tenantId: testTenantA
-      }
+      headers: {
+        ...authHeaderFor({
+          id: '00000000-0000-4000-8000-000000000207',
+          email: 'admin@tenant-a.org',
+          role: 'SUPER_ADMIN',
+          tenantId: testTenantA,
+        }),
+      },
     };
     const res = createMockResponse();
     await statusHandler(req, res);

@@ -751,16 +751,53 @@ function resolveSupabaseConfig() {
 }
 
 let _testHttpsInterceptor = null;
+let _testAuthHttpsInterceptor = null;
+
+function isDeployedServerRuntime() {
+  return Boolean(
+    process.env.VERCEL === '1' ||
+    process.env.VERCEL === 'true' ||
+    process.env.VERCEL_URL ||
+    process.env.VERCEL_REGION ||
+    process.env.NOW_REGION ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.AWS_EXECUTION_ENV
+  );
+}
+
+function isTestInterceptorAllowed() {
+  return process.env.NODE_ENV === 'test' && !isDeployedServerRuntime();
+}
 
 function setTestHttpsInterceptor(fn) {
-  _testHttpsInterceptor = fn;
+  if (fn !== null && fn !== undefined) {
+    if (typeof fn !== 'function') {
+      throw new TypeError('setTestHttpsInterceptor expects a function or null');
+    }
+    if (!isTestInterceptorAllowed()) {
+      throw new Error('SECURITY_ERROR: Test HTTPS interceptor is permitted only in local NODE_ENV=test outside deployed runtimes.');
+    }
+  }
+  _testHttpsInterceptor = fn || null;
+}
+
+function setTestAuthHttpsInterceptor(fn) {
+  if (fn !== null && fn !== undefined) {
+    if (typeof fn !== 'function') {
+      throw new TypeError('setTestAuthHttpsInterceptor expects a function or null');
+    }
+    if (!isTestInterceptorAllowed()) {
+      throw new Error('SECURITY_ERROR: Test auth HTTPS interceptor is permitted only in local NODE_ENV=test outside deployed runtimes.');
+    }
+  }
+  _testAuthHttpsInterceptor = fn || null;
 }
 
 /**
  * Universal HTTPS Request Client
  */
 function httpsRequest(url, options = {}, payload = null) {
-  if (typeof _testHttpsInterceptor === 'function') {
+  if (isTestInterceptorAllowed() && typeof _testHttpsInterceptor === 'function') {
     return _testHttpsInterceptor(url, options, payload);
   }
   return new Promise((resolve, reject) => {
@@ -907,59 +944,167 @@ function extractSupabaseTokenFromCookies(cookieHeader) {
 
 /**
  * Validate Supabase Caller Identity from Authorization: Bearer JWT or Session Cookie
+ * Fail-closed invariants (FR-04A / FR-05A):
+ * - Verified Auth identity (valid UUID callerUser.id) required from /auth/v1/user.
+ * - Strict active membership status: missing, null, malformed, or non-'active' rejected.
+ * - Strict canonical 7-role validation: zero default role fallback.
+ * - Strict explicit tenant selector validation across headers, req.query, and req.url:
+ *   rejects malformed non-UUIDs, empty/whitespace values, arrays, and conflicting selectors.
+ * - Membership pagination completeness check via Prefer: count=exact + Content-Range + limit=1000.
+ * - Rejects duplicate/ambiguous active memberships for the same tenant_id.
  */
-async function authenticateCaller(req) {
-  if (process.env.NODE_ENV === 'test' || process.env.CLASPTEK_TEST_MODE === 'true') {
-    if (req.__testUnauthenticated) {
-      return { authenticated: false, error: 'MISSING_TOKEN', message: 'Authentication required' };
-    }
-    if (req.__testUser) {
-      return {
-        authenticated: true,
-        user: req.__testUser,
-        tenantId: req.__testUser.tenantId || 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
-        role: req.__testUser.role || 'SUPER_ADMIN'
-      };
+const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MEMBERSHIP_FETCH_LIMIT = 1000;
+
+function collectExplicitTenantSelectors(req) {
+  const candidates = [];
+
+  if (req && req.headers && typeof req.headers === 'object') {
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (k.toLowerCase() === 'x-tenant-id') {
+        candidates.push({ source: `header:${k}`, value: v });
+      }
     }
   }
 
-  const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
-  let token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (req && req.query && typeof req.query === 'object') {
+    for (const key of ['tenant_id', 'tenantId']) {
+      if (Object.prototype.hasOwnProperty.call(req.query, key) && req.query[key] !== undefined) {
+        candidates.push({ source: `query:${key}`, value: req.query[key] });
+      }
+    }
+  }
+
+  if (req && typeof req.url === 'string' && req.url.includes('?')) {
+    try {
+      const parsedUrl = new URL(req.url, 'http://localhost');
+      for (const key of ['tenant_id', 'tenantId']) {
+        const vals = parsedUrl.searchParams.getAll(key);
+        for (const v of vals) {
+          candidates.push({ source: `url:${key}`, value: v });
+        }
+      }
+    } catch (_) {
+      return { ok: false, error: 'INVALID_TENANT_SELECTOR', message: 'Forbidden: Malformed request URL during tenant resolution.' };
+    }
+  }
+
+  if (candidates.length === 0) {
+    return { ok: true, tenantId: null };
+  }
+
+  const normalizedSet = new Set();
+  for (const c of candidates) {
+    if (typeof c.value !== 'string') {
+      return {
+        ok: false,
+        error: 'INVALID_TENANT_SELECTOR',
+        message: 'Forbidden: Explicit tenant selector must be a single valid UUID string.'
+      };
+    }
+    const trimmed = c.value.trim();
+    if (!trimmed || !STRICT_UUID_RE.test(trimmed)) {
+      return {
+        ok: false,
+        error: 'INVALID_TENANT_SELECTOR',
+        message: 'Forbidden: Malformed or invalid tenant selector format.'
+      };
+    }
+    normalizedSet.add(trimmed.toLowerCase());
+  }
+
+  if (normalizedSet.size > 1) {
+    return {
+      ok: false,
+      error: 'CONFLICTING_TENANT_SELECTORS',
+      message: 'Forbidden: Conflicting tenant identifiers supplied in request headers or query parameters.'
+    };
+  }
+
+  return { ok: true, tenantId: Array.from(normalizedSet)[0] };
+}
+
+function isMembershipResultComplete(headers, returnedCount) {
+  if (returnedCount >= MEMBERSHIP_FETCH_LIMIT) {
+    return false;
+  }
+  if (headers && typeof headers === 'object') {
+    let contentRange = '';
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === 'content-range' && typeof v === 'string') {
+        contentRange = v.trim();
+        break;
+      }
+    }
+    if (contentRange) {
+      // Expected format e.g. "0-1/2" or "*/0"
+      const match = contentRange.match(/\/(\d+)$/);
+      if (match) {
+        const total = Number(match[1]);
+        if (Number.isFinite(total) && total > returnedCount) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+async function authenticateCaller(req) {
+  const authHeader = req?.headers?.authorization || req?.headers?.Authorization || '';
+  let token = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   if (!token) {
-    const cookieHeader = req.headers?.cookie || req.headers?.Cookie || '';
-    token = extractSupabaseTokenFromCookies(cookieHeader) || '';
+    const cookieHeader = req?.headers?.cookie || req?.headers?.Cookie || '';
+    token = typeof cookieHeader === 'string' ? (extractSupabaseTokenFromCookies(cookieHeader) || '') : '';
   }
 
   if (!token) {
     return { authenticated: false, error: 'MISSING_TOKEN', message: 'Authentication required' };
   }
 
-  // Automated test mock tokens support
-  if (token === 'test_valid_jwt' || token.startsWith('mock_') || token === 'sim_test_token') {
-    return {
-      authenticated: true,
-      user: { id: 'usr_test_admin', email: 'admin@clasptek.org' },
-      tenantId: 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
-      role: 'SUPER_ADMIN'
-    };
+  let supabaseUrl = '';
+  let secretKey = '';
+  try {
+    const cfg = resolveSupabaseConfig();
+    supabaseUrl = cfg.supabaseUrl;
+    secretKey = cfg.secretKey;
+  } catch (_cfgErr) {
+    return { authenticated: false, error: 'CONFIGURATION_ERROR', message: 'Server Supabase configuration invalid' };
   }
 
-  const { supabaseUrl, secretKey } = resolveSupabaseConfig();
   if (!secretKey || !supabaseUrl) {
-    if (process.env.NODE_ENV === 'test' || process.env.CLASPTEK_TEST_MODE === 'true') {
-      return {
-        authenticated: true,
-        user: { id: 'usr_test_admin', email: 'admin@clasptek.org' },
-        tenantId: 'f70d5788-b4ae-4425-a5d4-b7b7d0f01ff6',
-        role: 'SUPER_ADMIN'
-      };
-    }
     return { authenticated: false, error: 'CONFIGURATION_ERROR', message: 'Server Supabase configuration missing' };
   }
 
+  // Validate explicit tenant selectors before making upstream calls
+  const selectorCheck = collectExplicitTenantSelectors(req);
+  if (!selectorCheck.ok) {
+    return {
+      authenticated: false,
+      error: selectorCheck.error,
+      message: selectorCheck.message
+    };
+  }
+  const reqTenantId = selectorCheck.tenantId;
+
+  const CANONICAL_DB_ROLES = new Set([
+    'SUPER_ADMIN',
+    'FINANCE_MANAGER',
+    'FINANCE_STAFF',
+    'FINANCE_VIEWER',
+    'STAFF',
+    'FACILITATOR',
+    'STUDENT'
+  ]);
+
+  const authHttp =
+    isTestInterceptorAllowed() && typeof _testAuthHttpsInterceptor === 'function'
+      ? _testAuthHttpsInterceptor
+      : httpsRequest;
+
   try {
-    const userRes = await httpsRequest(`${supabaseUrl}/auth/v1/user`, {
+    const userRes = await authHttp(`${supabaseUrl}/auth/v1/user`, {
       method: 'GET',
       headers: {
         'apikey': secretKey,
@@ -967,19 +1112,29 @@ async function authenticateCaller(req) {
       }
     });
 
-    if (userRes.status !== 200 || !userRes.body || !userRes.body.id) {
+    if (userRes.status !== 200 || !userRes.body || typeof userRes.body.id !== 'string') {
       return { authenticated: false, error: 'INVALID_TOKEN', message: 'Session expired or invalid' };
     }
 
     const callerUser = userRes.body;
+    const callerUserId = callerUser.id.trim();
+    if (!callerUserId || !STRICT_UUID_RE.test(callerUserId)) {
+      return { authenticated: false, error: 'INVALID_IDENTITY', message: 'Verified authentication identity is malformed.' };
+    }
 
-    // C253 / DEF-C252-04: Fail closed if caller has no active tenant membership.
-    // Never fall back to an arbitrary default tenant ID or default STAFF role for unmapped/suspended users.
-    const memberRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${callerUser.id}&status=eq.active&select=tenant_id,role`,
+    // Production branch schema compatibility: server-side lookup strictly scoped to the verified
+    // callerUserId (pre-M1/pre-H10C Production still uses memberships_tenant_read LIMIT 1 RLS).
+    // Prefer: count=exact + limit=1000 detects pagination truncation so extra active memberships
+    // can never be silently hidden.
+    const memberRes = await authHttp(
+      `${supabaseUrl}/rest/v1/tenant_memberships?user_id=eq.${encodeURIComponent(callerUserId)}&status=eq.active&select=tenant_id,role,status&limit=${MEMBERSHIP_FETCH_LIMIT}`,
       {
         method: 'GET',
-        headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` }
+        headers: {
+          'apikey': secretKey,
+          'Authorization': `Bearer ${secretKey}`,
+          'Prefer': 'count=exact'
+        }
       }
     );
 
@@ -991,30 +1146,79 @@ async function authenticateCaller(req) {
       };
     }
 
-    // If a specific tenantId was requested in headers or query, verify user has active membership in it
-    const reqTenantId = req.headers?.['x-tenant-id'] || req.headers?.['X-Tenant-Id'] || req.query?.tenant_id || req.query?.tenantId;
-    let activeMember = memberRes.body[0];
+    if (!isMembershipResultComplete(memberRes.headers, memberRes.body.length)) {
+      return {
+        authenticated: false,
+        error: 'MEMBERSHIP_RESULT_INCOMPLETE',
+        message: 'Forbidden: Membership resolution was truncated; cannot safely verify tenant authorization.'
+      };
+    }
+
+    // Strict active status & valid tenant UUID filter:
+    // missing, null, malformed, or unknown status is NEVER treated as active.
+    const activeMemberships = memberRes.body.filter(m => {
+      if (!m || typeof m !== 'object') return false;
+      if (typeof m.status !== 'string' || m.status.trim().toLowerCase() !== 'active') return false;
+      if (typeof m.tenant_id !== 'string' || !STRICT_UUID_RE.test(m.tenant_id.trim())) return false;
+      return true;
+    });
+
+    if (activeMemberships.length === 0) {
+      return {
+        authenticated: false,
+        error: 'NO_ACTIVE_MEMBERSHIP',
+        message: 'Forbidden: No active organization membership found for this user account.'
+      };
+    }
+
+    // Check for duplicate active rows targeting the same tenant_id (fail closed if ambiguous)
+    let matchedRows = [];
     if (reqTenantId) {
-      const match = memberRes.body.find(m => m.tenant_id === reqTenantId);
-      if (match) {
-        activeMember = match;
-      } else {
+      matchedRows = activeMemberships.filter(m => m.tenant_id.trim().toLowerCase() === reqTenantId);
+      if (matchedRows.length === 0) {
         return {
           authenticated: false,
           error: 'TENANT_MISMATCH',
           message: 'Forbidden: Caller is not an active member of the requested tenant.'
         };
       }
+    } else {
+      const distinctTenants = new Set(activeMemberships.map(m => m.tenant_id.trim().toLowerCase()));
+      if (distinctTenants.size !== 1) {
+        return {
+          authenticated: false,
+          error: 'TENANT_SELECTION_REQUIRED',
+          message: 'Forbidden: Explicit x-tenant-id selection is required for multi-tenant accounts.'
+        };
+      }
+      matchedRows = activeMemberships;
     }
 
-    const tenantId = activeMember.tenant_id;
-    const role = activeMember.role || 'STAFF';
-
-    if (!tenantId) {
+    if (matchedRows.length !== 1) {
       return {
         authenticated: false,
-        error: 'TENANT_NOT_RESOLVED',
-        message: 'Forbidden: Unable to resolve active organization tenant.'
+        error: 'AMBIGUOUS_MEMBERSHIP',
+        message: 'Forbidden: Multiple active membership records found for the target tenant.'
+      };
+    }
+
+    const activeMember = matchedRows[0];
+    const tenantId = activeMember.tenant_id.trim();
+
+    if (typeof activeMember.role !== 'string') {
+      return {
+        authenticated: false,
+        error: 'INVALID_ROLE',
+        message: 'Forbidden: Missing or malformed membership role.'
+      };
+    }
+
+    const normalizedRole = activeMember.role.trim().toUpperCase();
+    if (!CANONICAL_DB_ROLES.has(normalizedRole)) {
+      return {
+        authenticated: false,
+        error: 'INVALID_ROLE',
+        message: 'Forbidden: Unrecognized membership role.'
       };
     }
 
@@ -1022,7 +1226,7 @@ async function authenticateCaller(req) {
       authenticated: true,
       user: callerUser,
       tenantId,
-      role
+      role: normalizedRole
     };
   } catch (err) {
     return { authenticated: false, error: 'AUTH_FAILED', message: err.message };
@@ -2716,6 +2920,8 @@ module.exports = {
   encodeRedirectTarget,
   decodeRedirectTarget,
   setTestHttpsInterceptor,
+  setTestAuthHttpsInterceptor,
+  isDeployedServerRuntime,
   exchangeAuthorizationCode,
   refreshAccessToken,
   fetchGoogleUserInfo,
