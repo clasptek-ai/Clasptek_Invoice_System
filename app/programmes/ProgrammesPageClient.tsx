@@ -19,12 +19,36 @@ import { downloadSafeCsv } from '@/lib/utils/csv';
 
 interface ProgrammesPageClientProps {
   initialProgrammes: Programme[];
+  canCreate?: boolean;
 }
 
-export function ProgrammesPageClient({ initialProgrammes }: ProgrammesPageClientProps) {
+const DEFAULT_PROGRAMME_FORM = {
+  code: '',
+  name: '',
+  category: '',
+  description: '',
+  duration_weeks: '12',
+  session_count: '24',
+  tuition_fee: '0',
+  max_discount_pct: '0',
+  allow_installments: true,
+  installment_first_pct: '60',
+  installment_second_pct: '40',
+  status: 'active' as 'active' | 'draft',
+};
+
+export function ProgrammesPageClient({
+  initialProgrammes,
+  canCreate = false,
+}: ProgrammesPageClientProps) {
   const [programmes, setProgrammes] = useState<Programme[]>(initialProgrammes);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [createForm, setCreateForm] = useState(DEFAULT_PROGRAMME_FORM);
+  const [createErrors, setCreateErrors] = useState<Record<string, string>>({});
+  const [createGlobalError, setCreateGlobalError] = useState<string | null>(null);
+  const [isCreating, setIsCreating] = useState(false);
 
   const [lifecycleModal, setLifecycleModal] = useState<{
     isOpen: boolean;
@@ -171,6 +195,69 @@ export function ProgrammesPageClient({ initialProgrammes }: ProgrammesPageClient
     }
   }, [lifecycleModal]);
 
+  const handleOpenCreate = useCallback(() => {
+    setCreateForm(DEFAULT_PROGRAMME_FORM);
+    setCreateErrors({});
+    setCreateGlobalError(null);
+    setIsCreateOpen(true);
+  }, []);
+
+  const handleSubmitCreate = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (isCreating) return;
+      setCreateErrors({});
+      setCreateGlobalError(null);
+      setIsCreating(true);
+      try {
+        const res = await fetch('/api/admissions/programmes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code: createForm.code.trim().toUpperCase(),
+            name: createForm.name.trim(),
+            category: createForm.category.trim() || null,
+            description: createForm.description.trim() || null,
+            duration_weeks: Number(createForm.duration_weeks),
+            session_count: Number(createForm.session_count),
+            tuition_fee: Number(createForm.tuition_fee),
+            max_discount_pct: Number(createForm.max_discount_pct),
+            allow_installments: createForm.allow_installments,
+            installment_first_pct: Number(createForm.installment_first_pct),
+            installment_second_pct: Number(createForm.installment_second_pct),
+            status: createForm.status,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (data.fieldErrors && typeof data.fieldErrors === 'object') {
+            setCreateErrors(data.fieldErrors as Record<string, string>);
+          }
+          // Even on AUDIT_LOG_FAILED_AFTER_CREATE, refresh the list if the row persisted
+          if (data.programmeCreated && data.data) {
+            setProgrammes((prev) =>
+              [...prev, data.data as Programme].sort((a, b) => a.name.localeCompare(b.name))
+            );
+          }
+          setCreateGlobalError(data.error || 'Failed to create programme.');
+          return;
+        }
+        if (data.data) {
+          setProgrammes((prev) =>
+            [...prev, data.data as Programme].sort((a, b) => a.name.localeCompare(b.name))
+          );
+        }
+        setIsCreateOpen(false);
+        notify('success', `Programme ${data.data?.code || createForm.code.toUpperCase()} created successfully.`);
+      } catch (err) {
+        setCreateGlobalError(err instanceof Error ? err.message : 'Network error creating programme.');
+      } finally {
+        setIsCreating(false);
+      }
+    },
+    [createForm, isCreating]
+  );
+
   const handleExportCSV = () => {
     const headers = ['Code', 'ProgrammeName', 'Category', 'TuitionFee', 'DurationWeeks', 'Status'];
     const rows = programmes.map((p) => [
@@ -236,14 +323,17 @@ export function ProgrammesPageClient({ initialProgrammes }: ProgrammesPageClient
             >
               Export CSV
             </button>
-            <a
-              href="/apply"
-              className="cp-btn sm primary"
-              id="btnAddProgBtn"
-              style={{ fontWeight: 700, textDecoration: 'none' }}
-            >
-              + Add New Programme
-            </a>
+            {canCreate && (
+              <button
+                type="button"
+                onClick={handleOpenCreate}
+                className="cp-btn sm primary"
+                id="btnAddProgBtn"
+                style={{ fontWeight: 700 }}
+              >
+                + Add New Programme
+              </button>
+            )}
           </div>
         </div>
 
@@ -302,6 +392,288 @@ export function ProgrammesPageClient({ initialProgrammes }: ProgrammesPageClient
         onClose={() => setLifecycleModal((prev) => ({ ...prev, isOpen: false }))}
         onConfirm={handleConfirmLifecycleAction}
       />
+
+      {/* FR-03 A2: Create Academic Programme Modal */}
+      {isCreateOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="create-programme-title"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            padding: '16px',
+          }}
+        >
+          <div
+            style={{
+              background: '#FFFFFF',
+              borderRadius: '10px',
+              width: '100%',
+              maxWidth: '600px',
+              maxHeight: '90vh',
+              overflowY: 'auto',
+              padding: '22px',
+              boxShadow: '0 20px 45px rgba(15, 23, 42, 0.25)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+              <div>
+                <h2 id="create-programme-title" style={{ margin: 0, fontSize: '17px', fontWeight: 800, color: '#0F172A' }}>
+                  Add New Programme
+                </h2>
+                <p style={{ margin: '2px 0 0 0', fontSize: '12px', color: '#64748B' }}>
+                  Create an official CLASPTEK training programme with tuition and instalment rules.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close modal"
+                onClick={() => !isCreating && setIsCreateOpen(false)}
+                style={{ border: 'none', background: 'transparent', fontSize: '20px', cursor: 'pointer', color: '#64748B' }}
+              >
+                ×
+              </button>
+            </div>
+
+            {createGlobalError && (
+              <div
+                role="alert"
+                style={{
+                  padding: '9px 12px',
+                  marginBottom: '12px',
+                  borderRadius: '6px',
+                  background: '#FDE8E8',
+                  color: '#9B1C1C',
+                  border: '1px solid #F8B4B4',
+                  fontSize: '12.5px',
+                  fontWeight: 600,
+                }}
+              >
+                {createGlobalError}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmitCreate} noValidate>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: '10px', marginBottom: '10px' }}>
+                <div>
+                  <label htmlFor="prog-code" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    Programme Code *
+                  </label>
+                  <input
+                    id="prog-code"
+                    type="text"
+                    required
+                    placeholder="e.g. CLP-CYB"
+                    value={createForm.code}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, code: e.target.value.toUpperCase() }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.code ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px', fontFamily: 'monospace' }}
+                  />
+                  {createErrors.code && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.code}</div>}
+                </div>
+                <div>
+                  <label htmlFor="prog-name" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    Programme Name *
+                  </label>
+                  <input
+                    id="prog-name"
+                    type="text"
+                    required
+                    placeholder="e.g. Cybersecurity Foundations"
+                    value={createForm.name}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, name: e.target.value }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.name ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px' }}
+                  />
+                  {createErrors.name && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.name}</div>}
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '10px' }}>
+                <div>
+                  <label htmlFor="prog-category" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    Category
+                  </label>
+                  <input
+                    id="prog-category"
+                    type="text"
+                    placeholder="e.g. Tech Training"
+                    value={createForm.category}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, category: e.target.value }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.category ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px' }}
+                  />
+                  {createErrors.category && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.category}</div>}
+                </div>
+                <div>
+                  <label htmlFor="prog-status" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    Status *
+                  </label>
+                  <select
+                    id="prog-status"
+                    value={createForm.status}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, status: e.target.value as 'active' | 'draft' }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #CBD5E1', fontSize: '13px' }}
+                  >
+                    <option value="active">Active</option>
+                    <option value="draft">Draft</option>
+                  </select>
+                </div>
+              </div>
+
+              <div style={{ marginBottom: '10px' }}>
+                <label htmlFor="prog-desc" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                  Description
+                </label>
+                <textarea
+                  id="prog-desc"
+                  rows={2}
+                  placeholder="Brief overview of programme objectives and training delivery..."
+                  value={createForm.description}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, description: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.description ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px', resize: 'vertical' }}
+                />
+                {createErrors.description && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.description}</div>}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px', marginBottom: '10px' }}>
+                <div>
+                  <label htmlFor="prog-weeks" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    Duration (Weeks) *
+                  </label>
+                  <input
+                    id="prog-weeks"
+                    type="number"
+                    min={1}
+                    max={520}
+                    step={1}
+                    required
+                    value={createForm.duration_weeks}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, duration_weeks: e.target.value }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.duration_weeks ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px' }}
+                  />
+                  {createErrors.duration_weeks && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.duration_weeks}</div>}
+                </div>
+                <div>
+                  <label htmlFor="prog-sessions" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    Session Count *
+                  </label>
+                  <input
+                    id="prog-sessions"
+                    type="number"
+                    min={1}
+                    max={2000}
+                    step={1}
+                    required
+                    value={createForm.session_count}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, session_count: e.target.value }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.session_count ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px' }}
+                  />
+                  {createErrors.session_count && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.session_count}</div>}
+                </div>
+                <div>
+                  <label htmlFor="prog-fee" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    Tuition Fee (₦) *
+                  </label>
+                  <input
+                    id="prog-fee"
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    required
+                    value={createForm.tuition_fee}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, tuition_fee: e.target.value }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.tuition_fee ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px' }}
+                  />
+                  {createErrors.tuition_fee && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.tuition_fee}</div>}
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px', marginBottom: '12px' }}>
+                <div>
+                  <label htmlFor="prog-discount" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    Max Discount (%)
+                  </label>
+                  <input
+                    id="prog-discount"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.01"
+                    value={createForm.max_discount_pct}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, max_discount_pct: e.target.value }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.max_discount_pct ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px' }}
+                  />
+                  {createErrors.max_discount_pct && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.max_discount_pct}</div>}
+                </div>
+                <div>
+                  <label htmlFor="prog-inst1" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    1st Instalment (%)
+                  </label>
+                  <input
+                    id="prog-inst1"
+                    type="number"
+                    min={0}
+                    max={100}
+                    disabled={!createForm.allow_installments}
+                    value={createForm.installment_first_pct}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, installment_first_pct: e.target.value }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.installment_first_pct ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px' }}
+                  />
+                  {createErrors.installment_first_pct && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.installment_first_pct}</div>}
+                </div>
+                <div>
+                  <label htmlFor="prog-inst2" style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>
+                    2nd Instalment (%)
+                  </label>
+                  <input
+                    id="prog-inst2"
+                    type="number"
+                    min={0}
+                    max={100}
+                    disabled={!createForm.allow_installments}
+                    value={createForm.installment_second_pct}
+                    onChange={(e) => setCreateForm((f) => ({ ...f, installment_second_pct: e.target.value }))}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: `1px solid ${createErrors.installment_second_pct ? '#DC2626' : '#CBD5E1'}`, fontSize: '13px' }}
+                  />
+                  {createErrors.installment_second_pct && <div style={{ color: '#DC2626', fontSize: '11px', marginTop: '2px' }}>{createErrors.installment_second_pct}</div>}
+                </div>
+              </div>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', fontWeight: 600, marginBottom: '16px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={createForm.allow_installments}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, allow_installments: e.target.checked }))}
+                />
+                Allow tuition payment in two instalments (must total 100%)
+              </label>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                <button
+                  type="button"
+                  disabled={isCreating}
+                  onClick={() => setIsCreateOpen(false)}
+                  className="cp-btn sm secondary"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isCreating}
+                  className="cp-btn sm primary"
+                  style={{ fontWeight: 700 }}
+                >
+                  {isCreating ? 'Creating...' : 'Create Programme'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

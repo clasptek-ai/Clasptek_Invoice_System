@@ -1440,7 +1440,7 @@ async function runAllC240ATests() {
       ? path.join(process.cwd(), 'migrations', '20261029_fix_google_drive_connection_constraint.sql')
       : path.resolve(__dirname, '..', 'migrations', '20261029_fix_google_drive_connection_constraint.sql');
     assert(fs.existsSync(migrationPath), 'Forward migration file must exist');
-    const sql = fs.readFileSync(migrationPath, 'utf8');
+    const sql = fs.readFileSync(migrationPath, 'utf8').replace(/\r\n/g, '\n');
     assert(sql.includes('uq_google_drive_tenant_user_type\n        UNIQUE (tenant_id, user_id, connection_type)'), 'Must define composite constraint');
     assert(sql.includes('DROP CONSTRAINT uq_google_drive_tenant_user'), 'Must drop legacy constraint');
     assert(sql.includes("NOTIFY pgrst, 'reload schema'"), 'Must reload PostgREST schema cache');

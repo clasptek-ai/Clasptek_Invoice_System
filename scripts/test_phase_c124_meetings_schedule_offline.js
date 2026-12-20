@@ -177,19 +177,55 @@ console.log('\n=== Clasptek Phase C124: Meetings Schedule UX & Calendar Remediat
   // ===========================================================================
   // 2. Missing Calendar connection prevents invalid automatic Google Meet creation
   // ===========================================================================
-  await runAsyncTest('2.1: Server-side createOrValidateGoogleMeet fails closed with PROVIDER_UNSUPPORTED when disconnected', async () => {
+  await runAsyncTest('2.1: Server-side createOrValidateGoogleMeet fails closed with PROVIDER_UNSUPPORTED when disabled or disconnected', async () => {
+    const prevVercelEnv = process.env.VERCEL_ENV;
+    const prevClasptekEnv = process.env.CLASPTEK_ENV;
+    const prevStagingFlag = process.env.STAGING_GOOGLE_CALENDAR_ENABLED;
     try {
-      await googleMeetMod.createOrValidateGoogleMeet({
-        tenantId: 'unconnected-tenant-uuid',
-        title: 'Cloud Computing Seminar',
-        scheduledStart: new Date().toISOString(),
-        scheduledEnd: new Date(Date.now() + 3600000).toISOString(),
-      });
-      assert.fail('Must fail closed without Calendar connection');
-    } catch (err) {
-      assert.strictEqual(err.code, 'PROVIDER_UNSUPPORTED');
-      assert.strictEqual(err.statusCode, 400);
-      assert.ok(err.message.includes('Google Meet is not configured for this organization'));
+      // (a) Default (flag disabled): fails closed at the C240AY/C240BA deployment feature-flag gate
+      delete process.env.VERCEL_ENV;
+      delete process.env.CLASPTEK_ENV;
+      delete process.env.STAGING_GOOGLE_CALENDAR_ENABLED;
+      try {
+        await googleMeetMod.createOrValidateGoogleMeet({
+          tenantId: 'unconnected-tenant-uuid',
+          title: 'Cloud Computing Seminar',
+          scheduledStart: new Date().toISOString(),
+          scheduledEnd: new Date(Date.now() + 3600000).toISOString(),
+        });
+        assert.fail('Must fail closed when Calendar integration flag is disabled');
+      } catch (err) {
+        assert.strictEqual(err.code, 'PROVIDER_UNSUPPORTED');
+        assert.strictEqual(err.statusCode, 400);
+        assert.ok(
+          err.message.includes('Google Meet automated conference creation is not enabled'),
+          `Unexpected disabled-gate message: ${err.message}`
+        );
+      }
+
+      // (b) Staging flag enabled, tenant disconnected: fails closed at tenant connection check
+      process.env.VERCEL_ENV = 'preview';
+      process.env.STAGING_GOOGLE_CALENDAR_ENABLED = 'true';
+      try {
+        await googleMeetMod.createOrValidateGoogleMeet({
+          tenantId: 'unconnected-tenant-uuid',
+          title: 'Cloud Computing Seminar',
+          scheduledStart: new Date().toISOString(),
+          scheduledEnd: new Date(Date.now() + 3600000).toISOString(),
+        });
+        assert.fail('Must fail closed without Calendar connection');
+      } catch (err) {
+        assert.strictEqual(err.code, 'PROVIDER_UNSUPPORTED');
+        assert.strictEqual(err.statusCode, 400);
+        assert.ok(
+          err.message.includes('Google Meet is not configured for this organization'),
+          `Unexpected disconnected-tenant message: ${err.message}`
+        );
+      }
+    } finally {
+      if (prevVercelEnv === undefined) delete process.env.VERCEL_ENV; else process.env.VERCEL_ENV = prevVercelEnv;
+      if (prevClasptekEnv === undefined) delete process.env.CLASPTEK_ENV; else process.env.CLASPTEK_ENV = prevClasptekEnv;
+      if (prevStagingFlag === undefined) delete process.env.STAGING_GOOGLE_CALENDAR_ENABLED; else process.env.STAGING_GOOGLE_CALENDAR_ENABLED = prevStagingFlag;
     }
   });
 

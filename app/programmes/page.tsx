@@ -29,5 +29,10 @@ export default async function ProgrammesPage() {
 
   const { data: programmes } = await getProgrammes();
 
-  return <ProgrammesPageClient initialProgrammes={programmes} />;
+  return (
+    <ProgrammesPageClient
+      initialProgrammes={programmes}
+      canCreate={session.role === 'Super Admin'}
+    />
+  );
 }
