@@ -67,9 +67,11 @@ async function runPhaseC216Suite() {
     assert(personnelQueriesSource.includes('getNextPersonnelIdentifier'), 'Must generate authoritative employee ID');
   });
 
-  it('createOrLinkUserAccount generates secure invitation token with active/invited status', () => {
-    assert(personnelQueriesSource.includes('inviteToken'), 'Must return inviteToken');
+  it('createOrLinkUserAccount dispatches provider-backed invitation with invited status and zero raw token leak', () => {
+    assert(personnelQueriesSource.includes('invitationDispatched'), 'Must return invitationDispatched boolean');
+    assert(personnelQueriesSource.includes('dispatchProviderInvitation'), 'Must invoke dispatchProviderInvitation');
     assert(personnelQueriesSource.includes('status: \'invited\''), 'Must set status to invited');
+    assert(!personnelQueriesSource.includes('const inviteToken = `inv_'), 'Must not generate fabricated inv_ tokens');
   });
 
   it('Users API endpoint exposes POST for account creation gated to Super Admin', () => {
@@ -187,9 +189,21 @@ async function runPhaseC216Suite() {
     assert(usersRouteSource.includes('REVOKE_USER_SESSIONS'), 'Must audit REVOKE_USER_SESSIONS');
   });
 
-  it('Users PATCH supports invitation regeneration (resend-invite)', () => {
+  it('Users PATCH supports provider-backed invitation resend (resend-invite) and retires standalone token stub', () => {
+    const fr04bMigrationSql = fs.readFileSync(
+      path.join(baseDir, 'migrations/20261220_fr04b_atomic_programme_and_durable_invitation_controls.sql'),
+      'utf8'
+    );
     assert(usersRouteSource.includes('case \'resend-invite\':'), 'Must support resend-invite');
-    assert(usersRouteSource.includes('INVITATION_RESENT'), 'Must audit INVITATION_RESENT');
+    assert(usersRouteSource.includes('resendUserInvitation('), 'Route must delegate resend-invite to resendUserInvitation');
+    assert(personnelQueriesSource.includes('export async function resendUserInvitation'), 'Must export resendUserInvitation');
+    assert(personnelQueriesSource.includes('reserve_invitation_dispatch'), 'Must acquire durable invitation dispatch reservation');
+    assert(personnelQueriesSource.includes('finalize_invitation_dispatch'), 'Must finalize invitation dispatch and audit atomically');
+    assert(fr04bMigrationSql.includes("'INVITATION_RESENT'"), 'Must audit INVITATION_RESENT on accepted dispatch');
+    assert(fr04bMigrationSql.includes("'INVITATION_DISPATCH_FAILED'"), 'Must audit INVITATION_DISPATCH_FAILED on provider rejection');
+    assert(fr04bMigrationSql.includes("'INVITATION_DISPATCH_UNCERTAIN'"), 'Must audit INVITATION_DISPATCH_UNCERTAIN on timeout/uncertain dispatch');
+    assert(usersRouteSource.includes('INVITE_PROVISIONING_RETIRED'), 'Must explicitly retire provision-invite fake-token stub');
+    assert(!usersRouteSource.includes('const inviteToken = `inv_'), 'Route must never generate fabricated inv_ tokens');
   });
 
   // -------------------------------------------------------------------------
@@ -278,10 +292,12 @@ async function runPhaseC216Suite() {
     assert(clientComponentSource.includes('aria-labelledby'), 'Modals must include aria-labelledby');
   });
 
-  it('PeopleAccessPageClient provides copyable link modal without plaintext password exposure', () => {
+  it('PeopleAccessPageClient provides zero-exposure credential modal without raw links, copyable tokens, or plaintext passwords', () => {
     assert(clientComponentSource.includes('credentialModal'), 'Must provide credential presentation modal');
-    assert(clientComponentSource.includes('navigator.clipboard?.writeText'), 'Must provide copy button');
-    assert(clientComponentSource.includes('Confidentiality Notice'), 'Must provide security confidentiality notice');
+    assert(clientComponentSource.includes('Zero-Exposure Security Standard'), 'Must display Zero-Exposure Security Standard notice');
+    assert(clientComponentSource.includes('credentialModal.invitationDispatched'), 'Must distinguish provider-dispatched vs non-dispatched invitation state');
+    assert(!clientComponentSource.includes('/login?invite='), 'Must never construct fabricated /login?invite= links');
+    assert(!clientComponentSource.includes('navigator.clipboard?.writeText(credentialModal.link)'), 'Must not render copyable invitation token link');
   });
 
   // Summary

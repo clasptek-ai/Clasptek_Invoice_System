@@ -566,40 +566,123 @@ async function handleProvisionUser(req, res, body) {
     }));
   }
 
-  // Pre-check for duplicate email in auth.users
-  try {
-    const listRes = await httpsRequest(
-      `${supabaseUrl}/auth/v1/admin/users`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-    if (listRes.body && Array.isArray(listRes.body.users)) {
-      const existingAuth = listRes.body.users.find(u => (u.email || '').toLowerCase() === normalizedEmail);
-      if (existingAuth) {
+  // FR-04B.4 (FR-Q-D08): Removed the unpaginated GET /auth/v1/admin/users pre-check
+  // (which only scanned page 1 of GoTrue users). Authoritative email uniqueness is
+  // enforced by GoTrue POST /auth/v1/admin/users (HTTP 422 / email_exists -> 409 USER_EXISTS)
+  // and database unique constraints without exposing or deleting pre-existing users.
+
+  // Durable operation identity & optional caller idempotency reservation
+  const rawIdempotencyKey =
+    req.headers['x-idempotency-key'] ||
+    req.headers['X-Idempotency-Key'] ||
+    body.idempotencyKey ||
+    body.idempotency_key ||
+    null;
+
+  if (
+    rawIdempotencyKey !== null &&
+    (typeof rawIdempotencyKey !== 'string' ||
+      rawIdempotencyKey.trim().length < 4 ||
+      rawIdempotencyKey.trim().length > 128)
+  ) {
+    res.statusCode = 400;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: 'Validation Error: Idempotency key must be a string between 4 and 128 characters.',
+      code: 'INVALID_IDEMPOTENCY_KEY'
+    }));
+  }
+
+  const normalizedIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.trim() : null;
+  const operationId = normalizedIdempotencyKey
+    ? `idemp_prov_${authoritativeTenantId}_${crypto.createHash('sha256').update(normalizedIdempotencyKey).digest('hex').slice(0, 32)}`
+    : `prov_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+  let createdOpReservationByThisOp = false;
+  if (normalizedIdempotencyKey) {
+    try {
+      const existingOp = await httpsRequest(
+        `${supabaseUrl}/rest/v1/idempotency_keys?tenant_id=eq.${authoritativeTenantId}&id=eq.${encodeURIComponent(operationId)}&select=id,resource_id`,
+        { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
+      );
+      if (existingOp.status === 200 && Array.isArray(existingOp.body) && existingOp.body.length > 0) {
         res.statusCode = 409;
         res.setHeader('Content-Type', 'application/json');
         return res.end(JSON.stringify({
-          error: `A user account with email "${normalizedEmail}" already exists in the system.`,
-          code: 'USER_EXISTS'
+          error: 'Duplicate provisioning operation detected for this idempotency key.',
+          code: 'DUPLICATE_PROVISION_OPERATION',
+          operationId,
+          existingResourceId: existingOp.body[0].resource_id || null
         }));
       }
-    }
-  } catch (_) {}
 
-  // Allocate employee ID
-  let allocatedEmployeeId = null;
-  try {
-    allocatedEmployeeId = await allocateAuthoritativePersonnelId(supabaseUrl, secretKey, authoritativeTenantId, normalizedType, requestedEmployeeId);
-  } catch (err) {
-    res.statusCode = 500;
-    res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: `Failed to allocate sequential employee ID: ${err.message}` }));
+      const opReserveRes = await httpsRequest(
+        `${supabaseUrl}/rest/v1/idempotency_keys`,
+        {
+          method: 'POST',
+          headers: {
+            'apikey': secretKey,
+            'Authorization': `Bearer ${secretKey}`,
+            'Content-Type': 'application/json',
+            'Prefer': 'return=representation'
+          }
+        },
+        {
+          id: operationId,
+          tenant_id: authoritativeTenantId,
+          idempotency_key: `provision_user_${crypto.createHash('sha256').update(normalizedIdempotencyKey).digest('hex')}`,
+          resource_type: 'provision_user_operation',
+          resource_id: normalizedEmail
+        }
+      );
+
+      if (opReserveRes.status === 409) {
+        res.statusCode = 409;
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({
+          error: 'Duplicate provisioning operation detected for this idempotency key.',
+          code: 'DUPLICATE_PROVISION_OPERATION',
+          operationId
+        }));
+      }
+      if (opReserveRes.status >= 400) {
+        res.statusCode = 503;
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({
+          error: 'Unable to reserve durable provisioning operation identity at this time.',
+          code: 'OPERATION_RESERVATION_FAILED',
+          operationId
+        }));
+      }
+      createdOpReservationByThisOp = true;
+    } catch (err) {
+      res.statusCode = 503;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'Unable to reserve durable provisioning operation identity at this time.',
+        code: 'OPERATION_RESERVATION_FAILED',
+        operationId
+      }));
+    }
   }
+
+  const releaseOpReservationIfOwned = async () => {
+    if (!createdOpReservationByThisOp) return;
+    try {
+      await httpsRequest(
+        `${supabaseUrl}/rest/v1/idempotency_keys?id=eq.${encodeURIComponent(operationId)}&tenant_id=eq.${authoritativeTenantId}`,
+        { method: 'DELETE', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}`, 'Prefer': 'return=minimal' } }
+      );
+      createdOpReservationByThisOp = false;
+    } catch (_) {}
+  };
 
   // Step 1: Create genuine auth user (track strictly whether created by THIS operation — DEC-H10C-07)
   let createdAuthUser = null;
   let createdAuthUserByThisOp = false;
   let createdProfileId = null;
   let createdPersonnelId = null;
+  let createdMembershipByThisOp = false;
 
   try {
     const createAuthRes = await httpsRequest(
@@ -616,24 +699,75 @@ async function handleProvisionUser(req, res, body) {
     );
 
     if (createAuthRes.status >= 400 || !createAuthRes.body || !createAuthRes.body.id) {
+      await releaseOpReservationIfOwned();
       const errMsg = createAuthRes.body?.msg || createAuthRes.body?.message || 'Failed to create user in authentication directory.';
-      const statusCode = createAuthRes.status === 422 ? 409 : 500;
+      const isDuplicateIdentity =
+        createAuthRes.status === 422 ||
+        createAuthRes.body?.error_code === 'email_exists' ||
+        /already registered|already been registered|email_exists|duplicate/i.test(String(errMsg));
+      const statusCode = isDuplicateIdentity ? 409 : 500;
       res.statusCode = statusCode;
       res.setHeader('Content-Type', 'application/json');
-      return res.end(JSON.stringify({ error: errMsg, code: 'AUTH_PROVISION_FAILED' }));
+      return res.end(JSON.stringify({
+        error: isDuplicateIdentity
+          ? `A user account with email "${normalizedEmail}" already exists in the system.`
+          : errMsg,
+        code: isDuplicateIdentity ? 'USER_EXISTS' : 'AUTH_PROVISION_FAILED',
+        operationId
+      }));
     }
 
     createdAuthUser = createAuthRes.body;
     createdAuthUserByThisOp = true;
   } catch (err) {
+    await releaseOpReservationIfOwned();
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: `Auth API communication error: ${err.message}` }));
+    return res.end(JSON.stringify({ error: `Auth API communication error: ${err.message}`, operationId }));
   }
 
-  // Safe compensation helper (DEC-H10C-07): compensates ONLY records created by this operation
-  const compensate = async () => {
+  // Safe compensation helper (DEC-H10C-07 & FR-04B.4):
+  // - Compensates ONLY records created by THIS specific operation (never pre-existing accounts).
+  // - If auth.users deletion fails AFTER tenant_memberships was inserted, immediately
+  //   quarantines the newly created membership (status = 'suspended') via the authenticated
+  //   caller's JWT so an unaudited account can NEVER remain active, and records a durable
+  //   reconciliation marker in idempotency_keys.
+  const recordDurableReconciliationMarker = async (stage, rollbackErrors, quarantinedMembership) => {
+    try {
+      const markerId = `reconcile_${operationId}`;
+      await httpsRequest(
+        `${supabaseUrl}/rest/v1/idempotency_keys`,
+        {
+          method: 'POST',
+          headers: {
+            'apikey': secretKey,
+            'Authorization': `Bearer ${secretKey}`,
+            'Content-Type': 'application/json',
+            'Prefer': 'return=minimal'
+          }
+        },
+        {
+          id: markerId,
+          tenant_id: authoritativeTenantId,
+          idempotency_key: `${markerId}_${stage}`,
+          resource_type: 'provision_reconciliation_required',
+          resource_id: JSON.stringify({
+            stage,
+            authUserId: createdAuthUserByThisOp && createdAuthUser ? createdAuthUser.id : null,
+            profileId: createdProfileId,
+            personnelId: createdPersonnelId,
+            quarantinedMembership,
+            errors: rollbackErrors
+          }).slice(0, 250)
+        }
+      );
+    } catch (_) {}
+  };
+
+  const compensate = async (failureStage = 'unknown') => {
     const rollbackErrors = [];
+    let quarantinedMembership = false;
+
     if (createdPersonnelId) {
       try {
         const pDel = await httpsRequest(
@@ -643,6 +777,7 @@ async function handleProvisionUser(req, res, body) {
         if (pDel.status >= 400) rollbackErrors.push(`personnel_delete_${pDel.status}`);
       } catch (e) { rollbackErrors.push(`personnel_delete_${e.message}`); }
     }
+
     if (createdProfileId) {
       try {
         // M1 D5: service_role retains DELETE on public.profiles
@@ -653,16 +788,60 @@ async function handleProvisionUser(req, res, body) {
         if (prDel.status >= 400) rollbackErrors.push(`profile_delete_${prDel.status}`);
       } catch (e) { rollbackErrors.push(`profile_delete_${e.message}`); }
     }
+
+    let authUserDeleted = false;
     if (createdAuthUserByThisOp && createdAuthUser && createdAuthUser.id) {
       try {
         const aDel = await httpsRequest(
           `${supabaseUrl}/auth/v1/admin/users/${createdAuthUser.id}`,
           { method: 'DELETE', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
         );
-        if (aDel.status >= 400 && aDel.status !== 404) rollbackErrors.push(`auth_delete_${aDel.status}`);
+        if (aDel.status >= 400 && aDel.status !== 404) {
+          rollbackErrors.push(`auth_delete_${aDel.status}`);
+        } else {
+          authUserDeleted = true;
+        }
       } catch (e) { rollbackErrors.push(`auth_delete_${e.message}`); }
     }
-    return rollbackErrors;
+
+    // Fail-closed quarantine: if auth_delete failed after membership insertion,
+    // suspend the newly created membership immediately via caller JWT (M1 D6 UPDATE allowed)
+    // so an unaudited provisioned identity can never authenticate into the tenant.
+    if (createdMembershipByThisOp && !authUserDeleted && createdAuthUser && createdAuthUser.id) {
+      try {
+        const qRes = await httpsRequest(
+          `${supabaseUrl}/rest/v1/tenant_memberships?tenant_id=eq.${authoritativeTenantId}&user_id=eq.${encodeURIComponent(createdAuthUser.id)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              'apikey': authApiKey,
+              'Authorization': `Bearer ${token}`,
+              'Content-Type': 'application/json',
+              'Prefer': 'return=minimal'
+            }
+          },
+          {
+            status: 'suspended',
+            updated_at: new Date().toISOString()
+          }
+        );
+        if (qRes.status < 400) {
+          quarantinedMembership = true;
+        } else {
+          rollbackErrors.push(`membership_quarantine_${qRes.status}`);
+        }
+      } catch (e) {
+        rollbackErrors.push(`membership_quarantine_${e.message}`);
+      }
+    }
+
+    if (rollbackErrors.length === 0) {
+      await releaseOpReservationIfOwned();
+    } else {
+      await recordDurableReconciliationMarker(failureStage, rollbackErrors, quarantinedMembership);
+    }
+
+    return { rollbackErrors, quarantinedMembership };
   };
 
   // Step 2: Synchronize 6-column global public.profiles (Option B + M1 D5: service_role INSERT)
@@ -689,26 +868,52 @@ async function handleProvisionUser(req, res, body) {
     );
 
     if (profileInsertRes.status >= 400) {
-      const rbErrs = await compensate();
+      const { rollbackErrors: rbErrs } = await compensate('profile_sync');
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json');
       return res.end(JSON.stringify({
         error: rbErrs.length > 0
           ? `CRITICAL_PARTIAL_FAILURE: Profile creation failed and compensation encountered errors (${rbErrs.join(', ')}). Manual recovery required.`
           : 'Database error: Failed to synchronize global profile record.',
-        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PROFILE_SYNC_FAILED'
+        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PROFILE_SYNC_FAILED',
+        operationId
       }));
     }
     createdProfileId = createdAuthUser.id;
   } catch (err) {
-    const rbErrs = await compensate();
+    const { rollbackErrors: rbErrs } = await compensate('profile_sync_exception');
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({
       error: rbErrs.length > 0
         ? `CRITICAL_PARTIAL_FAILURE: Profile sync threw (${err.message}) and compensation failed (${rbErrs.join(', ')}).`
         : `Internal error synchronizing profile: ${err.message}`,
-      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PROFILE_SYNC_FAILED'
+      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PROFILE_SYNC_FAILED',
+      operationId
+    }));
+  }
+
+  // Allocate sequential employee ID only after identity & profile creation succeed
+  // (prevents duplicate email rejections from burning sequence numbers)
+  let allocatedEmployeeId = null;
+  try {
+    allocatedEmployeeId = await allocateAuthoritativePersonnelId(
+      supabaseUrl,
+      secretKey,
+      authoritativeTenantId,
+      normalizedType,
+      requestedEmployeeId
+    );
+  } catch (err) {
+    const { rollbackErrors: rbErrs } = await compensate('employee_id_allocation');
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: rbErrs.length > 0
+        ? `CRITICAL_PARTIAL_FAILURE: Employee ID allocation failed (${err.message}) and compensation failed (${rbErrs.join(', ')}).`
+        : `Failed to allocate sequential employee ID: ${err.message}`,
+      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'EMPLOYEE_ID_ALLOCATION_FAILED',
+      operationId
     }));
   }
 
@@ -757,32 +962,36 @@ async function handleProvisionUser(req, res, body) {
     );
 
     if (persInsertRes.status >= 400) {
-      const rbErrs = await compensate();
+      const { rollbackErrors: rbErrs } = await compensate('personnel_insert');
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json');
       return res.end(JSON.stringify({
         error: rbErrs.length > 0
           ? `CRITICAL_PARTIAL_FAILURE: Personnel creation failed and compensation failed (${rbErrs.join(', ')}).`
           : 'Database error: Failed to create personnel record.',
-        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PERSONNEL_INSERT_FAILED'
+        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PERSONNEL_INSERT_FAILED',
+        operationId
       }));
     }
 
     createdPersonnelId = personnelId;
     createdPersonnel = Array.isArray(persInsertRes.body) ? persInsertRes.body[0] : persInsertRes.body;
   } catch (err) {
-    const rbErrs = await compensate();
+    const { rollbackErrors: rbErrs } = await compensate('personnel_insert_exception');
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({
       error: rbErrs.length > 0
         ? `CRITICAL_PARTIAL_FAILURE: Personnel insert threw (${err.message}) and compensation failed (${rbErrs.join(', ')}).`
         : `Internal error creating personnel record: ${err.message}`,
-      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PERSONNEL_INSERT_FAILED'
+      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'PERSONNEL_INSERT_FAILED',
+      operationId
     }));
   }
 
-  // Step 4: Insert into public.tenant_memberships via AUTHENTICATED caller JWT (M1 D6 + companion RLS; NEVER swallowed!)
+  // Step 4: Insert into public.tenant_memberships with status='invited' (FR-06B D-05-PRV fail-closed!)
+  // An incomplete provisioning operation, crash, timeout, or audit outage can NEVER leave an active
+  // usable membership. Activation happens ONLY atomically in Step 5 alongside mandatory PROVISION_USER audit.
   try {
     const memInsertRes = await httpsRequest(
       `${supabaseUrl}/rest/v1/tenant_memberships`,
@@ -799,76 +1008,96 @@ async function handleProvisionUser(req, res, body) {
         tenant_id: authoritativeTenantId,
         user_id: createdAuthUser.id,
         role: normalizedRole,
-        status: 'active',
+        status: 'invited',
         created_at: nowIso,
         updated_at: nowIso
       }
     );
 
     if (memInsertRes.status >= 400) {
-      const rbErrs = await compensate();
+      const { rollbackErrors: rbErrs } = await compensate('membership_insert');
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json');
       return res.end(JSON.stringify({
         error: rbErrs.length > 0
           ? `CRITICAL_PARTIAL_FAILURE: Membership creation failed and compensation failed (${rbErrs.join(', ')}).`
           : 'Database error: Failed to create organization membership record.',
-        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'MEMBERSHIP_INSERT_FAILED'
+        code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'MEMBERSHIP_INSERT_FAILED',
+        operationId,
+        hasActiveAccess: false
       }));
     }
+    createdMembershipByThisOp = true;
   } catch (err) {
-    const rbErrs = await compensate();
+    const { rollbackErrors: rbErrs } = await compensate('membership_insert_exception');
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({
       error: rbErrs.length > 0
         ? `CRITICAL_PARTIAL_FAILURE: Membership insert threw (${err.message}) and compensation failed (${rbErrs.join(', ')}).`
         : `Internal error creating organization membership: ${err.message}`,
-      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'MEMBERSHIP_INSERT_FAILED'
+      code: rbErrs.length > 0 ? 'CRITICAL_PARTIAL_FAILURE' : 'MEMBERSHIP_INSERT_FAILED',
+      operationId,
+      hasActiveAccess: false
     }));
   }
 
-  // Step 5: Fail-closed audit log (M1 D1: authenticated INSERT with Prefer: return=minimal)
+  // Step 5: Atomic database activation ('invited' -> 'active') + mandatory PROVISION_USER audit RPC
+  // FR-06B D-05-PRV / D-05-AUD: If activation or audit fails, PostgreSQL rolls back BOTH atomically,
+  // leaving the membership in non-usable 'invited' state even if compensation/quarantine/marker all fail.
   try {
     const auditId = `aud_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const auditRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/finance_audit_log`,
+    const activateRes = await httpsRequest(
+      `${supabaseUrl}/rest/v1/rpc/activate_provisioned_user_with_audit`,
       {
         method: 'POST',
         headers: {
           'apikey': authApiKey,
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'application/json',
-          'Prefer': 'return=minimal'
+          'Prefer': 'return=representation'
         }
       },
       {
-        id: auditId,
-        tenant_id: authoritativeTenantId,
-        actor_id: callerUser.id,
-        actor_role: callerRole,
-        action: 'PROVISION_USER',
-        entity_type: 'personnel',
-        entity_id: personnelId,
-        entity_name: fullName.trim(),
-        source: 'supabase_app',
-        reason: `Admin provisioned user ${fullName.trim()} (${allocatedEmployeeId}) with role ${normalizedRole}.`
+        p_tenant_id: authoritativeTenantId,
+        p_target_user_id: createdAuthUser.id,
+        p_personnel_id: personnelId,
+        p_audit_id: auditId,
+        p_reason: `Admin provisioned user ${fullName.trim()} (${allocatedEmployeeId}) with role ${normalizedRole} [op:${operationId}].`
       }
     );
-    if (auditRes.status >= 400) {
+    if (activateRes.status >= 400 || !activateRes.body || activateRes.body.ok !== true) {
+      const { rollbackErrors: rbErrs, quarantinedMembership } = await compensate('audit_log_failure');
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json');
       return res.end(JSON.stringify({
-        error: 'Provisioning persisted, but authoritative security audit logging failed. Verify audit trail before proceeding.',
-        code: 'AUDIT_LOG_FAILED_AFTER_PROVISION'
+        error: rbErrs.length === 0
+          ? 'Authoritative security audit logging and activation failed; newly created provisioning records were rolled back.'
+          : `Authoritative security audit logging and activation failed and compensation encountered errors (${rbErrs.join(', ')}). Account remains non-active (${quarantinedMembership ? 'suspended' : 'invited'}); reconciliation required.`,
+        code: 'AUDIT_LOG_FAILED_AFTER_PROVISION',
+        operationId,
+        hasActiveAccess: false,
+        membershipStatus: rbErrs.length === 0 ? 'deleted' : (quarantinedMembership ? 'suspended' : 'invited'),
+        compensated: rbErrs.length === 0,
+        quarantinedMembership,
+        reconciliationRequired: rbErrs.length > 0
       }));
     }
   } catch (err) {
+    const { rollbackErrors: rbErrs, quarantinedMembership } = await compensate('audit_log_exception');
     res.statusCode = 500;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({
-      error: `Authoritative security audit logging failed: ${err.message}`,
-      code: 'AUDIT_LOG_FAILED_AFTER_PROVISION'
+      error: rbErrs.length === 0
+        ? `Authoritative security audit logging and activation failed (${err.message}); newly created provisioning records were rolled back.`
+        : `Authoritative security audit logging and activation failed (${err.message}) and compensation encountered errors (${rbErrs.join(', ')}). Account remains non-active (${quarantinedMembership ? 'suspended' : 'invited'}); reconciliation required.`,
+      code: 'AUDIT_LOG_FAILED_AFTER_PROVISION',
+      operationId,
+      hasActiveAccess: false,
+      membershipStatus: rbErrs.length === 0 ? 'deleted' : (quarantinedMembership ? 'suspended' : 'invited'),
+      compensated: rbErrs.length === 0,
+      quarantinedMembership,
+      reconciliationRequired: rbErrs.length > 0
     }));
   }
 
@@ -876,6 +1105,7 @@ async function handleProvisionUser(req, res, body) {
   res.setHeader('Content-Type', 'application/json');
   return res.end(JSON.stringify({
     success: true,
+    operationId,
     message: `User ${fullName.trim()} (${allocatedEmployeeId}) provisioned successfully with role ${normalizedRole}.`,
     personnel: createdPersonnel || { id: personnelId, employee_id: allocatedEmployeeId },
     user: {

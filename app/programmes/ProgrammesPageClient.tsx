@@ -233,12 +233,6 @@ export function ProgrammesPageClient({
           if (data.fieldErrors && typeof data.fieldErrors === 'object') {
             setCreateErrors(data.fieldErrors as Record<string, string>);
           }
-          // Even on AUDIT_LOG_FAILED_AFTER_CREATE, refresh the list if the row persisted
-          if (data.programmeCreated && data.data) {
-            setProgrammes((prev) =>
-              [...prev, data.data as Programme].sort((a, b) => a.name.localeCompare(b.name))
-            );
-          }
           setCreateGlobalError(data.error || 'Failed to create programme.');
           return;
         }

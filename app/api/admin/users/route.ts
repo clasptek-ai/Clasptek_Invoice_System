@@ -385,6 +385,7 @@ export async function PATCH(request: NextRequest) {
               code: inviteRes.code,
               error: inviteRes.error,
               invitationDispatched: inviteRes.invitationDispatched ?? false,
+              ...(inviteRes.reservationId ? { reservationId: inviteRes.reservationId } : {}),
               ...(inviteRes.retryAfterSeconds ? { retryAfterSeconds: inviteRes.retryAfterSeconds } : {}),
             },
             { status: inviteRes.status }
@@ -396,6 +397,7 @@ export async function PATCH(request: NextRequest) {
           invitationDispatched: true,
           message: inviteRes.message,
           email: inviteRes.email,
+          ...(inviteRes.reservationId ? { reservationId: inviteRes.reservationId } : {}),
         });
       }
 

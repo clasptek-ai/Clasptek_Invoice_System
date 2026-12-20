@@ -15,6 +15,7 @@ const ts = require('typescript');
 const ROOT = path.resolve(__dirname, '..');
 process.env.NODE_ENV = 'test';
 process.env.CLASPTEK_TEST_MODE = 'true';
+process.env.NEXT_PUBLIC_APP_URL = 'http://localhost:3000';
 
 let passed = 0;
 let failed = 0;
@@ -176,8 +177,23 @@ async function main() {
         from: (table) => {
           if (table === 'tenant_memberships') return chainable(() => ({ data: { status: 'invited', role: 'FACILITATOR' }, error: null }));
           if (table === 'personnel') return chainable(() => ({ data: { employment_status: 'active', email: 'wrong.hr@example.com' }, error: null }));
-          if (table === 'finance_audit_log') return chainable(() => ({ data: [], error: null }));
           throw new Error(`Unexpected table: ${table}`);
+        },
+        rpc: async (fn, params) => {
+          if (fn === 'reserve_invitation_dispatch') {
+            return { data: { ok: true, http_status: 200, reservation_id: `res_${params.p_target_user_id}` }, error: null };
+          }
+          if (fn === 'finalize_invitation_dispatch') {
+            const action =
+              params.p_outcome === 'ACCEPTED'
+                ? 'INVITATION_RESENT'
+                : params.p_outcome === 'UNCERTAIN'
+                  ? 'INVITATION_DISPATCH_UNCERTAIN'
+                  : 'INVITATION_DISPATCH_FAILED';
+            audits.push({ action, outcome: params.p_outcome, reservation_id: params.p_reservation_id });
+            return { data: { ok: true, reservation_id: params.p_reservation_id, status: params.p_outcome, audit_log_id: 'aud_1' }, error: null };
+          }
+          throw new Error(`Unexpected rpc: ${fn}`);
         },
       }),
       createSupabaseServiceClient: () => ({
@@ -189,12 +205,6 @@ async function main() {
               return providerResult;
             },
           },
-        },
-        from: (table) => {
-          if (table === 'finance_audit_log') {
-            return { insert: async (row) => { audits.push(row); return { error: null }; } };
-          }
-          throw new Error(`Unexpected service table: ${table}`);
         },
       }),
     });
@@ -234,8 +244,22 @@ async function main() {
         from: (table) => {
           if (table === 'tenant_memberships') return chainable(() => ({ data: { status: 'invited', role: 'STAFF' }, error: null }));
           if (table === 'personnel') return chainable(() => ({ data: { employment_status: 'active' }, error: null }));
-          if (table === 'finance_audit_log') return chainable(() => ({ data: [{ id: 'aud_recent' }], error: null }));
           throw new Error(`Unexpected table: ${table}`);
+        },
+        rpc: async (fn) => {
+          if (fn === 'reserve_invitation_dispatch') {
+            return {
+              data: {
+                ok: false,
+                http_status: 429,
+                code: 'INVITATION_COOLDOWN',
+                retry_after_seconds: 60,
+                error: 'An invitation was sent to this user recently. Please wait before resending.',
+              },
+              error: null,
+            };
+          }
+          throw new Error(`Unexpected rpc: ${fn}`);
         },
       }),
       createSupabaseServiceClient: () => ({
@@ -310,9 +334,9 @@ async function main() {
     }
   });
 
-  await test('A2.2 POST /api/admissions/programmes enforces Super Admin RBAC, duplicate 409, insert 201 + audit', async () => {
+  await test('A2.2 POST /api/admissions/programmes enforces Super Admin RBAC, duplicate 409, and atomic RPC creation + rollback on audit failure', async () => {
     let session = null;
-    let existingRows = [];
+    let existingCodes = new Set();
     let insertedRows = [];
     let auditRows = [];
     let auditErr = null;
@@ -324,30 +348,32 @@ async function main() {
       '@/lib/academics/programme-validation': progValidation,
       '@/lib/supabase/server': {
         createServerClient: async () => ({
-          from: (table) => {
-            if (table === 'programmes') {
-              return {
-                select: () => chainable(() => ({ data: existingRows, error: null })),
-                insert: (row) => ({
-                  select: () => ({
-                    single: async () => {
-                      insertedRows.push(row);
-                      return { data: row, error: null };
-                    },
-                  }),
-                }),
-              };
+          rpc: async (fn, params) => {
+            assert.strictEqual(fn, 'create_programme_with_audit');
+            if (existingCodes.has(`${params.p_tenant_id}:${params.p_code}`)) {
+              return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "uq_programmes_tenant_code"' } };
             }
-            if (table === 'finance_audit_log') {
-              return {
-                insert: async (row) => {
-                  if (auditErr) return { error: auditErr };
-                  auditRows.push(row);
-                  return { error: null };
-                },
-              };
+            if (auditErr) {
+              // Atomic transaction rollback: neither audit nor programme row persists
+              return { data: null, error: auditErr };
             }
-            throw new Error(`Unexpected table: ${table}`);
+            const row = {
+              id: params.p_programme_id,
+              tenant_id: params.p_tenant_id,
+              code: params.p_code,
+              name: params.p_name,
+              status: params.p_status,
+            };
+            existingCodes.add(`${params.p_tenant_id}:${params.p_code}`);
+            insertedRows.push(row);
+            auditRows.push({
+              id: params.p_audit_id,
+              tenant_id: params.p_tenant_id,
+              action: 'PROGRAMME_CREATED',
+              entity_id: params.p_programme_id,
+              actor_id: session.user.id,
+            });
+            return { data: row, error: null };
           },
         }),
       },
@@ -376,11 +402,11 @@ async function main() {
     }
 
     session = { user: { id: 'admin-1' }, role: 'Super Admin', tenantId: 'tenant-1' };
-    existingRows = [{ id: 'prog_existing' }];
+    existingCodes.add('tenant-1:CLP-SEC');
     const dup = await route.POST(makeRequest('http://localhost/api/admissions/programmes', validBody));
     assert.strictEqual(dup.status, 409);
 
-    existingRows = [];
+    existingCodes.clear();
     const created = await route.POST(makeRequest('http://localhost/api/admissions/programmes', validBody));
     const createdBody = await created.json();
     assert.strictEqual(created.status, 201);
@@ -390,12 +416,14 @@ async function main() {
     assert.strictEqual(auditRows[0].action, 'PROGRAMME_CREATED');
     assert.strictEqual(auditRows[0].actor_id, 'admin-1');
 
-    auditErr = { message: 'audit write denied' };
-    const audFail = await route.POST(makeRequest('http://localhost/api/admissions/programmes', validBody));
+    const countBeforeAuditFail = insertedRows.length;
+    auditErr = { code: 'P0001', message: 'audit write denied' };
+    const audFail = await route.POST(makeRequest('http://localhost/api/admissions/programmes', { ...validBody, code: 'CLP-SEC2' }));
     const audFailBody = await audFail.json();
     assert.strictEqual(audFail.status, 500);
-    assert.strictEqual(audFailBody.code, 'AUDIT_LOG_FAILED_AFTER_CREATE');
-    assert.strictEqual(audFailBody.programmeCreated, true);
+    assert.strictEqual(audFailBody.code, 'DATABASE_ERROR');
+    assert.strictEqual(audFailBody.programmeCreated, undefined);
+    assert.strictEqual(insertedRows.length, countBeforeAuditFail, 'Atomic rollback must leave zero persisted programme on audit failure');
   });
 
   // ---------------------------------------------------------------------------
@@ -434,6 +462,9 @@ async function main() {
           return { status: 201, body: [{ id: payload.id, employee_id: payload.employee_id }] };
         }
         if (url.includes('/rest/v1/tenant_memberships') && opts.method === 'POST') return { status: 201, body: '' };
+        if (url.includes('/rest/v1/rpc/activate_provisioned_user_with_audit') && opts.method === 'POST') {
+          return { status: 200, body: { ok: true, status: 'active' } };
+        }
         if (url.includes('/rest/v1/finance_audit_log') && opts.method === 'POST') return { status: 201, body: '' };
         return { status: 200, body: [] };
       });

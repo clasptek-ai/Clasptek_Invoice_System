@@ -797,61 +797,349 @@ export async function initiateAdminPasswordReset(
 
 // ─── FR-03 A1: Genuine provider-backed invitation dispatch ──────────────────
 
-export const INVITATION_RESEND_COOLDOWN_MS = 60_000;
-const INVITATION_ACTOR_LIMIT = 10;
-const INVITATION_ACTOR_WINDOW_MS = 10 * 60_000;
-const invitationActorBuckets = new Map<string, number[]>();
+// ─── FR-03 A1 / FR-04B.3: Durable concurrency-safe invitation dispatch ──────
 
-export function resetInvitationRateLimitForTests(): void {
-  invitationActorBuckets.clear();
+export const INVITATION_RESEND_COOLDOWN_MS = 60_000;
+export const INVITATION_ACTOR_LIMIT = 10;
+export const INVITATION_ACTOR_WINDOW_MS = 10 * 60_000;
+
+const INVITATION_PRODUCTION_PROJECT_REF = 'logaawoigfxnisimfatf';
+const INVITATION_STAGING_PROJECT_REF = 'dwhjoiebzwnjdpcvcwvs';
+const CANONICAL_PRODUCTION_ORIGIN = 'https://app.clasptek.org';
+const FORBIDDEN_LEGACY_HOST = 'portal.clasptek.org';
+const PRODUCTION_HOST = 'app.clasptek.org';
+
+export type InvitationRedirectValidationResult =
+  | {
+      ok: true;
+      redirectUrl: string;
+      origin: string;
+      environment: 'production' | 'preview_or_staging' | 'local';
+    }
+  | {
+      ok: false;
+      code:
+        | 'INVITATION_REDIRECT_ENV_CONFLICT'
+        | 'INVITATION_REDIRECT_CONFIG_MISSING'
+        | 'INVITATION_REDIRECT_CONFIG_INVALID';
+      error: string;
+    };
+
+function extractStrictSupabaseRef(rawUrl: string): string | null {
+  const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed.includes('%')) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+  if (parsed.port && parsed.port !== '443') return null;
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) return null;
+  const host = parsed.hostname.toLowerCase();
+  const match = host.match(/^([a-z0-9]{10,32})\.supabase\.co$/);
+  if (!match) return null;
+  const ref = match[1];
+  if (ref !== INVITATION_PRODUCTION_PROJECT_REF && ref !== INVITATION_STAGING_PROJECT_REF) {
+    return null;
+  }
+  return ref;
 }
 
-function consumeInvitationActorQuota(actorId: string): boolean {
-  const now = Date.now();
-  const recent = (invitationActorBuckets.get(actorId) || []).filter(
-    (t) => t > now - INVITATION_ACTOR_WINDOW_MS
-  );
-  if (recent.length >= INVITATION_ACTOR_LIMIT) {
-    invitationActorBuckets.set(actorId, recent);
+export function resolveValidatedInvitationRedirectUrl(): InvitationRedirectValidationResult {
+  const isPreviewOrStaging =
+    process.env.VERCEL_ENV === 'preview' ||
+    process.env.CLASPTEK_ENV === 'preview' ||
+    process.env.CLASPTEK_ENV === 'staging' ||
+    process.env.NEXT_PUBLIC_VERCEL_ENV === 'preview' ||
+    process.env.NEXT_PUBLIC_CLASPTEK_ENV === 'preview' ||
+    process.env.NEXT_PUBLIC_CLASPTEK_ENV === 'staging';
+
+  const hasProdMarker =
+    process.env.VERCEL_ENV === 'production' || process.env.CLASPTEK_ENV === 'production';
+
+  if (hasProdMarker && isPreviewOrStaging) {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_ENV_CONFLICT',
+      error:
+        'Conflicting deployment environment markers detected (Production vs Preview/Staging). Invitation dispatch blocked.',
+    };
+  }
+
+  const isProd = hasProdMarker && !isPreviewOrStaging;
+
+  const rawSupaA = (process.env.SUPABASE_URL || '').trim();
+  const rawSupaB = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  const refA = rawSupaA ? extractStrictSupabaseRef(rawSupaA) : null;
+  const refB = rawSupaB ? extractStrictSupabaseRef(rawSupaB) : null;
+
+  if ((rawSupaA && !refA) || (rawSupaB && !refB) || (refA && refB && refA !== refB)) {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_ENV_CONFLICT',
+      error:
+        'Invalid or conflicting Supabase project URL configuration detected. Invitation dispatch blocked.',
+    };
+  }
+
+  const activeRef = refA || refB;
+  if (activeRef) {
+    if (isProd && activeRef !== INVITATION_PRODUCTION_PROJECT_REF) {
+      return {
+        ok: false,
+        code: 'INVITATION_REDIRECT_ENV_CONFLICT',
+        error:
+          'Production deployment marker conflicts with non-Production Supabase project reference. Invitation dispatch blocked.',
+      };
+    }
+    if (!isProd && activeRef === INVITATION_PRODUCTION_PROJECT_REF) {
+      return {
+        ok: false,
+        code: 'INVITATION_REDIRECT_ENV_CONFLICT',
+        error:
+          'Non-Production runtime references quarantined Production Supabase project. Invitation dispatch blocked.',
+      };
+    }
+  }
+
+  const stagingUrlRaw = (process.env.STAGING_APP_URL || '').trim();
+  const publicAppUrlRaw = (process.env.NEXT_PUBLIC_APP_URL || '').trim();
+  const rawCandidate = isPreviewOrStaging
+    ? stagingUrlRaw || publicAppUrlRaw
+    : publicAppUrlRaw;
+
+  if (!rawCandidate) {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_CONFIG_MISSING',
+      error: isPreviewOrStaging
+        ? 'Preview/Staging invitation dispatch requires an explicit STAGING_APP_URL or NEXT_PUBLIC_APP_URL; fallback to Production is prohibited.'
+        : 'Application base URL (NEXT_PUBLIC_APP_URL) is not configured. Invitation dispatch blocked.',
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawCandidate);
+  } catch {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+      error: 'Configured application base URL is not a valid URL.',
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+      error: 'Configured application base URL must not contain embedded credentials.',
+    };
+  }
+
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+      error: 'Configured application base URL must specify an origin only (no path, query, or hash).',
+    };
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname === FORBIDDEN_LEGACY_HOST) {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+      error: 'Deprecated legacy domain portal.clasptek.org is not permitted for invitation redirects.',
+    };
+  }
+
+  if (isProd) {
+    if (parsed.origin.toLowerCase() !== CANONICAL_PRODUCTION_ORIGIN) {
+      return {
+        ok: false,
+        code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+        error: `Verified Production requires NEXT_PUBLIC_APP_URL to match ${CANONICAL_PRODUCTION_ORIGIN}.`,
+      };
+    }
+    return {
+      ok: true,
+      origin: CANONICAL_PRODUCTION_ORIGIN,
+      redirectUrl: `${CANONICAL_PRODUCTION_ORIGIN}/reset-password`,
+      environment: 'production',
+    };
+  }
+
+  if (isPreviewOrStaging) {
+    if (parsed.protocol !== 'https:') {
+      return {
+        ok: false,
+        code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+        error: 'Preview/Staging invitation redirect URL must use https:.',
+      };
+    }
+    if (hostname === PRODUCTION_HOST) {
+      return {
+        ok: false,
+        code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+        error: 'Preview/Staging invitation redirect URL must not target Production (app.clasptek.org).',
+      };
+    }
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') {
+      return {
+        ok: false,
+        code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+        error: 'Preview/Staging invitation redirect URL must not target localhost.',
+      };
+    }
+    return {
+      ok: true,
+      origin: parsed.origin,
+      redirectUrl: `${parsed.origin}/reset-password`,
+      environment: 'preview_or_staging',
+    };
+  }
+
+  if (hostname === PRODUCTION_HOST) {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+      error: 'Non-production environment must not dispatch invitations redirecting to Production (app.clasptek.org).',
+    };
+  }
+
+  const isLocalHost = hostname === 'localhost' || hostname === '127.0.0.1';
+  if (isLocalHost) {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return {
+        ok: false,
+        code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+        error: 'Local application base URL must use http: or https:.',
+      };
+    }
+  } else if (parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      code: 'INVITATION_REDIRECT_CONFIG_INVALID',
+      error: 'Non-localhost application base URL must use https:.',
+    };
+  }
+
+  return {
+    ok: true,
+    origin: parsed.origin,
+    redirectUrl: `${parsed.origin}/reset-password`,
+    environment: 'local',
+  };
+}
+
+export type ProviderDispatchOutcome = 'ACCEPTED' | 'REJECTED' | 'UNCERTAIN';
+
+export interface ProviderInvitationDispatchResult {
+  accepted: boolean;
+  outcome: ProviderDispatchOutcome;
+  error?: string;
+  errorCode?: string;
+  providerStatus?: number;
+}
+
+/**
+ * Retained as a no-op for test-suite import compatibility.
+ * FR-04B.3 removed all in-process rate-limit buckets in favor of durable
+ * PostgreSQL reservations serialized via pg_advisory_xact_lock.
+ */
+export function resetInvitationRateLimitForTests(): void {
+  // Durable reservation state resides in public.invitation_dispatch_reservations.
+}
+
+function isUncertainNetworkFailure(message: string, providerStatus?: number): boolean {
+  if (typeof providerStatus === 'number' && providerStatus > 0) {
     return false;
   }
-  recent.push(now);
-  invitationActorBuckets.set(actorId, recent);
-  return true;
-}
-
-function resolveInvitationRedirectUrl(): string {
-  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || 'https://app.clasptek.org').replace(/\/+$/, '');
-  // Invited users land on the secure password-setup screen, which resolves identity
-  // exclusively from the provider-issued session (never from client-supplied email).
-  return `${appUrl}/reset-password`;
+  return /timeout|timed out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|UND_ERR_|fetch failed|network error|socket hang up|AbortError/i.test(
+    message
+  );
 }
 
 /**
  * Dispatch a Supabase Auth invitation email through the authentication provider.
  * The provider generates and delivers the single-use link; no token or link is ever
  * returned to the caller, logged, or persisted by this application.
- * For an existing, never-confirmed auth user the provider re-sends the invitation;
- * a confirmed user is rejected by the provider (email_exists).
+ *
+ * FR-04B.3:
+ * - Enforces explicit environment-specific redirect URL validation (never falling back
+ *   to Production https://app.clasptek.org in Preview/Staging or unconfigured runtimes).
+ * - Distinguishes ACCEPTED, deterministic REJECTED, and network-timeout UNCERTAIN outcomes.
  */
 export async function dispatchProviderInvitation(
-  email: string
-): Promise<{ accepted: boolean; error?: string; providerStatus?: number }> {
+  email: string,
+  validatedRedirectUrl?: string
+): Promise<ProviderInvitationDispatchResult> {
+  let redirectTo = validatedRedirectUrl;
+  if (!redirectTo) {
+    const redirectCheck = resolveValidatedInvitationRedirectUrl();
+    if (!redirectCheck.ok) {
+      return {
+        accepted: false,
+        outcome: 'REJECTED',
+        error: redirectCheck.error,
+        errorCode: redirectCheck.code,
+      };
+    }
+    redirectTo = redirectCheck.redirectUrl;
+  }
+
   try {
     const adminClient = activeDeps.createSupabaseServiceClient();
     if (!adminClient.auth?.admin?.inviteUserByEmail) {
-      return { accepted: false, error: 'Authentication provider invitation API is unavailable.' };
+      return {
+        accepted: false,
+        outcome: 'REJECTED',
+        error: 'Authentication provider invitation API is unavailable.',
+        errorCode: 'PROVIDER_API_UNAVAILABLE',
+      };
     }
     const { error } = await adminClient.auth.admin.inviteUserByEmail(email, {
-      redirectTo: resolveInvitationRedirectUrl(),
+      redirectTo,
     });
     if (error) {
       const status = (error as { status?: number }).status;
-      return { accepted: false, error: error.message || 'Provider rejected invitation request.', providerStatus: status };
+      const msg = error.message || 'Provider rejected invitation request.';
+      if (isUncertainNetworkFailure(msg, status)) {
+        return {
+          accepted: false,
+          outcome: 'UNCERTAIN',
+          error: msg,
+          errorCode: 'PROVIDER_NETWORK_TIMEOUT',
+        };
+      }
+      return {
+        accepted: false,
+        outcome: 'REJECTED',
+        error: msg,
+        errorCode: status === 429 ? 'PROVIDER_RATE_LIMITED' : 'PROVIDER_REJECTED',
+        providerStatus: status,
+      };
     }
-    return { accepted: true };
+    return { accepted: true, outcome: 'ACCEPTED' };
   } catch (err: unknown) {
-    return { accepted: false, error: err instanceof Error ? err.message : String(err) };
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isUncertainNetworkFailure(msg)) {
+      return {
+        accepted: false,
+        outcome: 'UNCERTAIN',
+        error: msg,
+        errorCode: 'PROVIDER_NETWORK_TIMEOUT',
+      };
+    }
+    return {
+      accepted: false,
+      outcome: 'REJECTED',
+      error: msg,
+      errorCode: 'PROVIDER_EXCEPTION',
+    };
   }
 }
 
@@ -864,16 +1152,22 @@ export interface ResendInvitationResult {
   email?: string;
   invitationDispatched?: boolean;
   retryAfterSeconds?: number;
+  reservationId?: string;
 }
 
 /**
- * FR-03 A1: Resend a genuine portal invitation to an invited (never-activated) member.
- * - Super Admin authorization is enforced by the calling route.
- * - Target must hold an 'invited' membership in the caller's tenant (Option B authoritative).
- * - Uses the authoritative registered Auth email (C340); never personnel/HR email.
+ * FR-03 A1 / FR-04B.3: Resend a genuine portal invitation to an invited member.
+ * - Super Admin authorization is enforced by both the calling route and the
+ *   SECURITY INVOKER database reservation/finalization RPCs.
+ * - Enforces explicit environment-specific redirect validation before touching Auth or DB.
+ * - Pre-verifies tenant membership and personnel eligibility via caller-scoped RLS client
+ *   before looking up auth.users identity (preventing cross-tenant identity probing).
+ * - Uses authoritative registered Auth email (C340); never personnel/HR email.
  * - Rejects confirmed/activated auth identities (use password reset instead).
- * - Duplicate protection: per-target DB-backed cooldown + per-actor in-process quota.
- * - Success is only reported when the provider accepts the dispatch.
+ * - Serializes per-target cooldown (60s) and per-actor quota (10 / 600s) durably across
+ *   serverless instances via public.reserve_invitation_dispatch (pg_advisory_xact_lock).
+ * - Atomically records ACCEPTED, REJECTED, or UNCERTAIN outcomes and mandatory
+ *   finance_audit_log entries via public.finalize_invitation_dispatch.
  */
 export async function resendUserInvitation(
   tenantId: string,
@@ -882,11 +1176,30 @@ export async function resendUserInvitation(
   reason?: string
 ): Promise<ResendInvitationResult> {
   if (!tenantId || !targetUserId) {
-    return { success: false, status: 400, code: 'INVALID_REQUEST', error: 'Organization context and target user are required.' };
+    return {
+      success: false,
+      status: 400,
+      code: 'INVALID_REQUEST',
+      error: 'Organization context and target user are required.',
+      invitationDispatched: false,
+    };
+  }
+
+  // 1. Fail closed on missing, invalid, or environment-mismatched redirect URL configuration
+  const redirectCheck = resolveValidatedInvitationRedirectUrl();
+  if (!redirectCheck.ok) {
+    return {
+      success: false,
+      status: 503,
+      code: redirectCheck.code,
+      error: redirectCheck.error,
+      invitationDispatched: false,
+    };
   }
 
   const supabase = await activeDeps.createServerClient();
 
+  // 2. Tenant-scoped pre-check via caller's RLS-bound client (blocks cross-tenant auth probing)
   let membership: { status?: string | null; role?: string | null } | null = null;
   try {
     const { data, error } = await supabase
@@ -897,16 +1210,34 @@ export async function resendUserInvitation(
       .maybeSingle();
     if (error) {
       console.error('[resendUserInvitation] Membership lookup failed:', error.message);
-      return { success: false, status: 503, code: 'MEMBERSHIP_LOOKUP_FAILED', error: 'Unable to verify user membership at this time.' };
+      return {
+        success: false,
+        status: 503,
+        code: 'MEMBERSHIP_LOOKUP_FAILED',
+        error: 'Unable to verify user membership at this time.',
+        invitationDispatched: false,
+      };
     }
     membership = data;
   } catch (err: unknown) {
     console.error('[resendUserInvitation] Membership lookup threw:', err instanceof Error ? err.message : String(err));
-    return { success: false, status: 503, code: 'MEMBERSHIP_LOOKUP_FAILED', error: 'Unable to verify user membership at this time.' };
+    return {
+      success: false,
+      status: 503,
+      code: 'MEMBERSHIP_LOOKUP_FAILED',
+      error: 'Unable to verify user membership at this time.',
+      invitationDispatched: false,
+    };
   }
 
   if (!membership) {
-    return { success: false, status: 404, code: 'MEMBERSHIP_NOT_FOUND', error: 'User account not found within this organization.' };
+    return {
+      success: false,
+      status: 404,
+      code: 'MEMBERSHIP_NOT_FOUND',
+      error: 'User account not found within this organization.',
+      invitationDispatched: false,
+    };
   }
 
   if (membership.status !== 'invited') {
@@ -914,7 +1245,13 @@ export async function resendUserInvitation(
       membership.status === 'active'
         ? 'This account is already active. Use the password reset workflow instead.'
         : 'Invitations can only be resent to accounts in the invited state.';
-    return { success: false, status: 409, code: 'NOT_IN_INVITED_STATE', error: hint };
+    return {
+      success: false,
+      status: 409,
+      code: 'NOT_IN_INVITED_STATE',
+      error: hint,
+      invitationDispatched: false,
+    };
   }
 
   try {
@@ -925,31 +1262,72 @@ export async function resendUserInvitation(
       .eq('user_id', targetUserId)
       .maybeSingle();
     if (persErr) {
-      return { success: false, status: 503, code: 'PERSONNEL_LOOKUP_FAILED', error: 'Unable to verify personnel status at this time.' };
+      return {
+        success: false,
+        status: 503,
+        code: 'PERSONNEL_LOOKUP_FAILED',
+        error: 'Unable to verify personnel status at this time.',
+        invitationDispatched: false,
+      };
     }
     if (pers && ['deactivated', 'terminated', 'suspended'].includes(String(pers.employment_status))) {
-      return { success: false, status: 409, code: 'PERSONNEL_INACTIVE', error: 'Cannot invite a deactivated, suspended or terminated personnel account.' };
+      return {
+        success: false,
+        status: 409,
+        code: 'PERSONNEL_INACTIVE',
+        error: 'Cannot invite a deactivated, suspended or terminated personnel account.',
+        invitationDispatched: false,
+      };
     }
   } catch {
-    return { success: false, status: 503, code: 'PERSONNEL_LOOKUP_FAILED', error: 'Unable to verify personnel status at this time.' };
+    return {
+      success: false,
+      status: 503,
+      code: 'PERSONNEL_LOOKUP_FAILED',
+      error: 'Unable to verify personnel status at this time.',
+      invitationDispatched: false,
+    };
   }
 
-  // Authoritative registered Auth identity (C340). Fail closed if unavailable.
+  // 3. Authoritative registered Auth identity (C340). Fail closed if unavailable.
   const serviceClient = activeDeps.createSupabaseServiceClient();
-  let authUser: { email?: string | null; email_confirmed_at?: string | null; confirmed_at?: string | null; last_sign_in_at?: string | null } | null = null;
+  let authUser: {
+    email?: string | null;
+    email_confirmed_at?: string | null;
+    confirmed_at?: string | null;
+    last_sign_in_at?: string | null;
+  } | null = null;
   try {
     const { data: authRes, error: authErr } = await serviceClient.auth.admin.getUserById(targetUserId);
     if (authErr || !authRes?.user) {
-      return { success: false, status: 404, code: 'AUTH_IDENTITY_NOT_FOUND', error: 'Authentication identity for this account could not be resolved.' };
+      return {
+        success: false,
+        status: 404,
+        code: 'AUTH_IDENTITY_NOT_FOUND',
+        error: 'Authentication identity for this account could not be resolved.',
+        invitationDispatched: false,
+      };
     }
     authUser = authRes.user;
   } catch {
-    return { success: false, status: 503, code: 'AUTH_IDENTITY_LOOKUP_FAILED', error: 'Unable to resolve authentication identity at this time.' };
+    return {
+      success: false,
+      status: 503,
+      code: 'AUTH_IDENTITY_LOOKUP_FAILED',
+      error: 'Unable to resolve authentication identity at this time.',
+      invitationDispatched: false,
+    };
   }
 
   const targetEmail = String(authUser?.email || '').trim().toLowerCase();
   if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
-    return { success: false, status: 422, code: 'NO_REGISTERED_EMAIL', error: 'Target account has no registered email address.' };
+    return {
+      success: false,
+      status: 422,
+      code: 'NO_REGISTERED_EMAIL',
+      error: 'Target account has no registered email address.',
+      invitationDispatched: false,
+    };
   }
 
   if (authUser?.email_confirmed_at || authUser?.confirmed_at || authUser?.last_sign_in_at) {
@@ -957,66 +1335,155 @@ export async function resendUserInvitation(
       success: false,
       status: 409,
       code: 'IDENTITY_ALREADY_CONFIRMED',
-      error: 'This identity has already been confirmed. Invitation resend is not applicable; use the password reset workflow after activating the membership.',
+      error:
+        'This identity has already been confirmed. Invitation resend is not applicable; use the password reset workflow after activating the membership.',
+      invitationDispatched: false,
     };
   }
 
-  // Per-target cooldown backed by the authoritative audit ledger (survives instance restarts).
+  // 4. Durable, advisory-lock-serialized cooldown & actor quota reservation in PostgreSQL
+  const cooldownSeconds = Math.ceil(INVITATION_RESEND_COOLDOWN_MS / 1000);
+  const actorWindowSeconds = Math.ceil(INVITATION_ACTOR_WINDOW_MS / 1000);
+
+  let reservationId = '';
   try {
-    const since = new Date(Date.now() - INVITATION_RESEND_COOLDOWN_MS).toISOString();
-    const { data: recent, error: recentErr } = await supabase
-      .from('finance_audit_log')
-      .select('id, created_at')
-      .eq('tenant_id', tenantId)
-      .eq('entity_id', targetUserId)
-      .eq('action', 'INVITATION_RESENT')
-      .gte('created_at', since)
-      .limit(1);
-    if (recentErr) {
-      return { success: false, status: 503, code: 'COOLDOWN_CHECK_FAILED', error: 'Unable to verify invitation cooldown at this time.' };
-    }
-    if (Array.isArray(recent) && recent.length > 0) {
+    const { data: reserveData, error: reserveErr } = await supabase.rpc(
+      'reserve_invitation_dispatch',
+      {
+        p_tenant_id: tenantId,
+        p_target_user_id: targetUserId,
+        p_target_email: targetEmail,
+        p_cooldown_seconds: cooldownSeconds,
+        p_actor_limit: INVITATION_ACTOR_LIMIT,
+        p_actor_window_seconds: actorWindowSeconds,
+      }
+    );
+
+    if (reserveErr || !reserveData) {
+      const pgCode = (reserveErr as { code?: string } | null)?.code;
+      console.error('[resendUserInvitation] Reservation RPC failed:', reserveErr?.message || 'empty response');
       return {
         success: false,
-        status: 429,
-        code: 'INVITATION_COOLDOWN',
-        error: 'An invitation was sent to this user recently. Please wait before resending.',
-        retryAfterSeconds: Math.ceil(INVITATION_RESEND_COOLDOWN_MS / 1000),
+        status: 503,
+        code: pgCode === '42883' || pgCode === 'PGRST202' ? 'MIGRATION_REQUIRED' : 'RESERVATION_UNAVAILABLE',
+        error: 'Unable to acquire durable invitation dispatch reservation at this time.',
+        invitationDispatched: false,
       };
     }
-  } catch {
-    return { success: false, status: 503, code: 'COOLDOWN_CHECK_FAILED', error: 'Unable to verify invitation cooldown at this time.' };
-  }
 
-  if (!consumeInvitationActorQuota(actor.id)) {
+    const resPayload = reserveData as {
+      ok?: boolean;
+      http_status?: number;
+      code?: string;
+      error?: string;
+      retry_after_seconds?: number;
+      reservation_id?: string;
+    };
+
+    if (!resPayload.ok) {
+      return {
+        success: false,
+        status: resPayload.http_status || 429,
+        code: resPayload.code || 'INVITATION_RESERVATION_DENIED',
+        error: resPayload.error || 'Invitation dispatch reservation was denied.',
+        invitationDispatched: false,
+        ...(typeof resPayload.retry_after_seconds === 'number'
+          ? { retryAfterSeconds: resPayload.retry_after_seconds }
+          : {}),
+      };
+    }
+
+    reservationId = String(resPayload.reservation_id || '').trim();
+    if (!reservationId) {
+      return {
+        success: false,
+        status: 503,
+        code: 'RESERVATION_UNAVAILABLE',
+        error: 'Invalid reservation identifier returned by database.',
+        invitationDispatched: false,
+      };
+    }
+  } catch (err: unknown) {
+    console.error('[resendUserInvitation] Reservation RPC threw:', err instanceof Error ? err.message : String(err));
     return {
       success: false,
-      status: 429,
-      code: 'INVITATION_RATE_LIMITED',
-      error: 'Too many invitation requests. Please try again later.',
-      retryAfterSeconds: Math.ceil(INVITATION_ACTOR_WINDOW_MS / 1000),
+      status: 503,
+      code: 'RESERVATION_UNAVAILABLE',
+      error: 'Unable to acquire durable invitation dispatch reservation at this time.',
+      invitationDispatched: false,
     };
   }
 
-  const dispatch = await dispatchProviderInvitation(targetEmail);
+  // 5. External authentication provider dispatch (cannot be rolled back via SQL once sent)
+  const dispatch = await dispatchProviderInvitation(targetEmail, redirectCheck.redirectUrl);
+
+  // 6. Atomic finalization of reservation outcome + authoritative finance_audit_log entry
+  const auditReason =
+    dispatch.outcome === 'ACCEPTED'
+      ? reason || `Invitation to ${targetEmail} accepted for delivery by authentication provider.`
+      : dispatch.outcome === 'UNCERTAIN'
+        ? `Invitation dispatch to ${targetEmail} encountered an uncertain network/provider timeout; cooldown lease retained to prevent duplicate delivery.`
+        : `Invitation dispatch to ${targetEmail} rejected by authentication provider.`;
+
+  let finalizationFailed = false;
+  try {
+    const { data: finData, error: finErr } = await supabase.rpc('finalize_invitation_dispatch', {
+      p_tenant_id: tenantId,
+      p_reservation_id: reservationId,
+      p_outcome: dispatch.outcome,
+      p_provider_status: dispatch.providerStatus ?? null,
+      p_error_code: dispatch.errorCode ?? null,
+      p_audit_id: null,
+      p_reason: auditReason,
+    });
+    if (finErr || !(finData as { ok?: boolean } | null)?.ok) {
+      finalizationFailed = true;
+      console.error(
+        '[resendUserInvitation] Finalization RPC failed:',
+        finErr?.message || 'non-ok response'
+      );
+    }
+  } catch (err: unknown) {
+    finalizationFailed = true;
+    console.error(
+      '[resendUserInvitation] Finalization RPC threw:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+
+  if (finalizationFailed) {
+    // Notice: The RESERVED row remains persisted in public.invitation_dispatch_reservations,
+    // which keeps the 60s per-target cooldown active to block duplicate resends while
+    // signaling operators to reconcile the reservation ledger.
+    return {
+      success: false,
+      status: 500,
+      code: 'AUDIT_FINALIZATION_FAILED_AFTER_DISPATCH',
+      invitationDispatched: dispatch.outcome === 'ACCEPTED',
+      email: targetEmail,
+      reservationId,
+      error:
+        dispatch.outcome === 'ACCEPTED'
+          ? 'The invitation was accepted by the authentication provider, but reservation finalization and audit logging failed. The cooldown reservation remains active to prevent duplicate emails.'
+          : `Invitation dispatch outcome (${dispatch.outcome}) could not be finalized in the audit ledger. Verify reservation ${reservationId}.`,
+    };
+  }
+
+  if (dispatch.outcome === 'UNCERTAIN') {
+    return {
+      success: false,
+      status: 504,
+      code: 'INVITATION_DISPATCH_UNCERTAIN',
+      invitationDispatched: false,
+      email: targetEmail,
+      reservationId,
+      retryAfterSeconds: cooldownSeconds,
+      error:
+        'Authentication provider timed out or experienced an indeterminate network interruption. A cooldown reservation has been retained to prevent duplicate invitation emails; verify whether the email arrived before retrying.',
+    };
+  }
 
   if (!dispatch.accepted) {
-    try {
-      await recordFinanceAuditLogFailClosed({
-        tenantId,
-        action: 'INVITATION_DISPATCH_FAILED',
-        entityType: 'user',
-        entityId: targetUserId,
-        entityName: targetEmail,
-        actorId: actor.id,
-        actorRole: actor.role,
-        reason: `Invitation dispatch to ${targetEmail} rejected by authentication provider.`,
-        source: 'people_and_access',
-        newState: { status: 'invited', providerStatus: dispatch.providerStatus ?? null },
-      });
-    } catch (auditErr: unknown) {
-      console.error('[resendUserInvitation] Failure audit could not be recorded:', auditErr instanceof Error ? auditErr.message : String(auditErr));
-    }
     const rateLimited = dispatch.providerStatus === 429;
     return {
       success: false,
@@ -1024,31 +1491,8 @@ export async function resendUserInvitation(
       code: rateLimited ? 'PROVIDER_RATE_LIMITED' : 'INVITATION_DISPATCH_FAILED',
       error: `Authentication provider rejected the invitation request: ${dispatch.error}`,
       invitationDispatched: false,
-    };
-  }
-
-  try {
-    await recordFinanceAuditLogFailClosed({
-      tenantId,
-      action: 'INVITATION_RESENT',
-      entityType: 'user',
-      entityId: targetUserId,
-      entityName: targetEmail,
-      actorId: actor.id,
-      actorRole: actor.role,
-      reason: reason || `Invitation to ${targetEmail} accepted for delivery by authentication provider.`,
-      source: 'people_and_access',
-      newState: { status: 'invited', dispatch: 'accepted_by_provider' },
-    });
-  } catch (auditErr: unknown) {
-    console.error('[resendUserInvitation] Audit failed after accepted dispatch:', auditErr instanceof Error ? auditErr.message : String(auditErr));
-    return {
-      success: false,
-      status: 500,
-      code: 'AUDIT_LOG_FAILED_AFTER_DISPATCH',
-      invitationDispatched: true,
-      email: targetEmail,
-      error: 'The invitation was accepted by the authentication provider, but security audit logging failed. Verify the audit trail.',
+      reservationId,
+      ...(rateLimited ? { retryAfterSeconds: cooldownSeconds } : {}),
     };
   }
 
@@ -1057,7 +1501,9 @@ export async function resendUserInvitation(
     status: 200,
     invitationDispatched: true,
     email: targetEmail,
-    message: 'Invitation accepted for delivery by the authentication provider. Actual inbox delivery is not confirmed by the provider.',
+    reservationId,
+    message:
+      'Invitation accepted for delivery by the authentication provider. Actual inbox delivery is not confirmed by the provider.',
   };
 }
 
@@ -1363,15 +1809,21 @@ export async function createOrLinkUserAccount(
     return { success: false, error: `Failed to create membership: ${memErr.message}` };
   }
 
-  // 4. Genuine provider-backed invitation (FR-03 A1). Only newly created, never-confirmed
+  // 4. Genuine provider-backed invitation (FR-03 A1 / FR-04B.3). Only newly created, never-confirmed
   // identities receive an invitation; linked existing identities keep their credentials.
   let invitationDispatched = false;
   let invitationError: string | undefined;
   if (createdAuthUserId) {
-    const dispatch = await dispatchProviderInvitation(normalizedEmail);
-    invitationDispatched = dispatch.accepted;
-    if (!dispatch.accepted) {
-      invitationError = `Invitation email was not accepted by the authentication provider: ${dispatch.error}. Use Resend Invite once the issue is resolved.`;
+    const redirectCheck = resolveValidatedInvitationRedirectUrl();
+    if (!redirectCheck.ok) {
+      invitationDispatched = false;
+      invitationError = `${redirectCheck.error} Use Resend Invite once application URL configuration is verified.`;
+    } else {
+      const dispatch = await dispatchProviderInvitation(normalizedEmail, redirectCheck.redirectUrl);
+      invitationDispatched = dispatch.accepted;
+      if (!dispatch.accepted) {
+        invitationError = `Invitation email was not accepted by the authentication provider: ${dispatch.error}. Use Resend Invite once the issue is resolved.`;
+      }
     }
   } else {
     invitationError = 'Existing identity linked; no invitation email was sent.';

@@ -61,114 +61,96 @@ export async function POST(request: NextRequest) {
     const tenantId = session.tenantId;
     const supabase = await createServerClient();
 
-    // Tenant-scoped uniqueness pre-check (authoritative guard remains uq_programmes_tenant_code).
-    const { data: existing, error: dupErr } = await supabase
-      .from('programmes')
-      .select('id')
-      .eq('tenant_id', tenantId)
-      .eq('code', input.code)
-      .limit(1);
-
-    if (dupErr) {
-      console.error('[POST /api/admissions/programmes] Duplicate check failed:', dupErr.message);
-      return NextResponse.json(
-        { error: 'Unable to verify programme code uniqueness at this time.', code: 'DATABASE_ERROR' },
-        { status: 503 }
-      );
-    }
-    if (Array.isArray(existing) && existing.length > 0) {
-      return NextResponse.json(
-        { error: `A programme with code "${input.code}" already exists.`, code: 'DUPLICATE_CODE', fieldErrors: { code: 'Code already in use.' } },
-        { status: 409 }
-      );
-    }
-
-    const nowIso = new Date().toISOString();
     const programmeId = `prog_${Date.now()}_${randomBytes(4).toString('hex')}`;
-    const row = {
-      id: programmeId,
-      tenant_id: tenantId,
-      code: input.code,
-      name: input.name,
-      description: input.description,
-      duration_weeks: input.duration_weeks,
-      session_count: input.session_count,
-      tuition_fee: input.tuition_fee,
-      max_discount_pct: input.max_discount_pct,
-      allow_installments: input.allow_installments,
-      installment_first_pct: input.installment_first_pct,
-      installment_second_pct: input.installment_second_pct,
-      status: input.status,
-      metadata: input.category ? { category: input.category } : {},
-      created_at: nowIso,
-      updated_at: nowIso,
-    };
+    const auditId = `aud_${Date.now()}_${randomBytes(4).toString('hex')}`;
 
-    const { data: inserted, error: insertErr } = await supabase
-      .from('programmes')
-      .insert(row)
-      .select('*')
-      .single();
+    // FR-04B.2 (FR-Q-D03): Execute programme creation and mandatory PROGRAMME_CREATED
+    // audit insertion atomically inside one SECURITY INVOKER PostgreSQL transaction.
+    // Any failure rolls back both operations; zero unaudited programmes can persist.
+    const { data: inserted, error: rpcErr } = await supabase.rpc(
+      'create_programme_with_audit',
+      {
+        p_tenant_id: tenantId,
+        p_programme_id: programmeId,
+        p_audit_id: auditId,
+        p_code: input.code,
+        p_name: input.name,
+        p_description: input.description,
+        p_duration_weeks: input.duration_weeks,
+        p_session_count: input.session_count,
+        p_tuition_fee: input.tuition_fee,
+        p_max_discount_pct: input.max_discount_pct,
+        p_allow_installments: input.allow_installments,
+        p_installment_first_pct: input.installment_first_pct,
+        p_installment_second_pct: input.installment_second_pct,
+        p_status: input.status,
+        p_category: input.category,
+      }
+    );
 
-    if (insertErr || !inserted) {
-      const pgCode = (insertErr as { code?: string } | null)?.code;
+    if (rpcErr || !inserted) {
+      const pgCode = (rpcErr as { code?: string } | null)?.code;
       if (pgCode === '23505') {
         return NextResponse.json(
-          { error: `A programme with code "${input.code}" already exists.`, code: 'DUPLICATE_CODE', fieldErrors: { code: 'Code already in use.' } },
+          {
+            error: `A programme with code "${input.code}" already exists.`,
+            code: 'DUPLICATE_CODE',
+            fieldErrors: { code: 'Code already in use.' },
+          },
           { status: 409 }
+        );
+      }
+      if (pgCode === '22023') {
+        return NextResponse.json(
+          {
+            error: rpcErr?.message || 'Programme validation failed.',
+            code: 'VALIDATION_ERROR',
+          },
+          { status: 400 }
         );
       }
       if (pgCode === '23514') {
         return NextResponse.json(
-          { error: 'Programme values violate a database constraint.', code: 'CONSTRAINT_VIOLATION' },
+          {
+            error: 'Programme values violate a database constraint.',
+            code: 'CONSTRAINT_VIOLATION',
+          },
           { status: 400 }
         );
       }
-      if (pgCode === '42501') {
+      if (pgCode === '28000') {
         return NextResponse.json(
-          { error: 'Programme creation was rejected by database policy.', code: 'POLICY_DENIED' },
+          { error: 'Unauthorized', code: 'UNAUTHORIZED' },
+          { status: 401 }
+        );
+      }
+      if (pgCode === '42501' || pgCode === 'P0012') {
+        return NextResponse.json(
+          {
+            error: 'Programme creation was rejected by database authorization policy.',
+            code: 'POLICY_DENIED',
+          },
           { status: 403 }
         );
       }
-      console.error('[POST /api/admissions/programmes] Insert failed:', insertErr?.message || 'no row returned');
-      return NextResponse.json(
-        { error: 'Unable to create programme at this time.', code: 'DATABASE_ERROR' },
-        { status: 500 }
+      if (pgCode === '42883' || pgCode === 'PGRST202') {
+        console.error('[POST /api/admissions/programmes] Transactional RPC unavailable:', rpcErr?.message);
+        return NextResponse.json(
+          {
+            error: 'Transactional programme creation RPC is unavailable. Verify database migration deployment.',
+            code: 'MIGRATION_REQUIRED',
+          },
+          { status: 503 }
+        );
+      }
+      console.error(
+        '[POST /api/admissions/programmes] Transactional creation failed (rolled back):',
+        rpcErr?.message || 'no row returned'
       );
-    }
-
-    // Fail-closed audit (authenticated INSERT; policy requires actor_id = auth.uid()).
-    const { error: auditErr } = await supabase.from('finance_audit_log').insert({
-      id: `aud_${Date.now()}_${randomBytes(3).toString('hex')}`,
-      tenant_id: tenantId,
-      action: 'PROGRAMME_CREATED',
-      entity_type: 'programme',
-      entity_id: programmeId,
-      entity_name: `${input.code} — ${input.name}`,
-      old_state: null,
-      new_state: {
-        code: input.code,
-        name: input.name,
-        status: input.status,
-        tuition_fee: input.tuition_fee,
-        duration_weeks: input.duration_weeks,
-        session_count: input.session_count,
-      },
-      reason: 'Programme created via academic programme management.',
-      actor_id: session.user.id,
-      actor_role: session.role,
-      source: 'programme_management',
-      created_at: nowIso,
-    });
-
-    if (auditErr) {
-      console.error('[POST /api/admissions/programmes] Audit failed after create:', auditErr.message);
       return NextResponse.json(
         {
-          error: 'Programme was created, but security audit logging failed. Verify the audit trail.',
-          code: 'AUDIT_LOG_FAILED_AFTER_CREATE',
-          programmeCreated: true,
-          data: inserted,
+          error: 'Unable to create programme at this time. Transaction rolled back.',
+          code: 'DATABASE_ERROR',
         },
         { status: 500 }
       );

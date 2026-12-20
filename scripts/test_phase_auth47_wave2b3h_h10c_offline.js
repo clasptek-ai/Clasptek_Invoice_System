@@ -295,11 +295,14 @@ async function main() {
       if (url.includes('/rest/v1/tenant_memberships') && opts.method === 'POST') {
         assert.strictEqual(opts.headers.Authorization, `Bearer ${FAKE_JWT}`, 'Membership insert must use caller authenticated JWT');
         assert.strictEqual(opts.headers.Prefer, 'return=minimal');
+        assert.strictEqual(payload.status, 'invited', 'Fail-closed FR-06B lifecycle requires initial membership status=invited');
         return { status: 201, body: '' };
       }
-      if (url.includes('/rest/v1/finance_audit_log') && opts.method === 'POST') {
-        assert.strictEqual(opts.headers.Prefer, 'return=minimal');
-        return { status: 201, body: '' };
+      if (url.includes('/rest/v1/rpc/activate_provisioned_user_with_audit') && opts.method === 'POST') {
+        assert.strictEqual(opts.headers.Authorization, `Bearer ${FAKE_JWT}`, 'Activation RPC must use caller authenticated JWT');
+        assert.strictEqual(payload.p_tenant_id, TENANT_A);
+        assert.strictEqual(payload.p_target_user_id, USER_NEW);
+        return { status: 200, body: { ok: true, status: 'active', tenant_id: TENANT_A, user_id: USER_NEW } };
       }
       return { status: 200, body: [] };
     });
@@ -315,7 +318,11 @@ async function main() {
     assert.strictEqual(out.success, true);
     assert.strictEqual(out.user.id, USER_NEW);
     assert(out.personnel && out.personnel.id);
-    assert(log.some(c => c.url.includes('/rest/v1/profiles') && c.method === 'POST'));
+    const profilePost = log.find(c => c.url.includes('/rest/v1/profiles') && c.method === 'POST');
+    assert(profilePost, 'Expected profiles POST');
+    assert.strictEqual(profilePost.payload.role, undefined, 'Profiles insert must not write role');
+    assert.strictEqual(profilePost.payload.tenant_id, undefined, 'Profiles insert must not write tenant_id');
+    assert(log.some(c => c.url.includes('/rest/v1/rpc/activate_provisioned_user_with_audit') && c.method === 'POST'), 'Expected atomic activation+audit RPC');
   });
 
   await runTest('PROVISION', '11_UnauthorizedRoleAndExistingGlobalIdentityProtected', async () => {
@@ -410,6 +417,7 @@ async function main() {
       if (url.includes('/rest/v1/profiles') && opts.method === 'POST') return { status: 201, body: '' };
       if (url.includes('/rest/v1/personnel') && opts.method === 'POST') return { status: 201, body: [{ id: payload.id }] };
       if (url.includes('/rest/v1/tenant_memberships') && opts.method === 'POST') return { status: 201, body: '' };
+      if (url.includes('/rest/v1/rpc/activate_provisioned_user_with_audit') && opts.method === 'POST') return { status: 403, body: { message: 'audit denied' } };
       if (url.includes('/rest/v1/finance_audit_log') && opts.method === 'POST') return { status: 403, body: { message: 'audit denied' } };
       return { status: 200, body: [] };
     });
