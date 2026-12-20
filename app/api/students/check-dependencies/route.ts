@@ -6,6 +6,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthoritativeSession } from '@/lib/auth/server';
+import { STUDENTS_ALLOWED_ROLES } from '@/types/auth';
 import { createServerClient } from '@/lib/supabase/server';
 import { checkStudentDependencies } from '@/lib/students/mutations';
 
@@ -18,8 +19,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const allowedRoles = ['Super Admin', 'Finance Manager'];
-    if (!allowedRoles.includes(session.role)) {
+    // Phase 2B.6.24 (DEC-2) & FR-05B: Strictly Super Admin only
+    if (!STUDENTS_ALLOWED_ROLES.includes(session.role)) {
       return NextResponse.json(
         { error: `Forbidden: Role '${session.role}' is not authorized to inspect student dependencies.` },
         { status: 403 }
