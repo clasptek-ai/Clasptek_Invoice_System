@@ -71,12 +71,6 @@ const SvgActivity = () => (
   </svg>
 );
 
-const SvgCopy = () => (
-  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-  </svg>
-);
-
 interface PeopleAccessProps {
   initialPersonnel: AdminPersonnel[];
   initialUsers: AdminUser[];
@@ -490,9 +484,11 @@ export function PeopleAccessPageClient({
     fullName: string;
     email: string;
     role?: string;
-    link: string;
-    token: string;
+    link?: string;
+    token?: string;
     actionType: 'invite' | 'reset';
+    invitationDispatched?: boolean;
+    detail?: string;
   } | null>(null);
 
   const isSuperAdmin = currentUserRole === 'Super Admin';
@@ -879,16 +875,15 @@ export function PeopleAccessPageClient({
           setIsAddModalOpen(false);
           notify('success', `Personnel & Portal Account provisioned for ${formData.fullName}`);
 
-          const link = `${window.location.origin}/login?invite=${result.data.inviteToken}`;
           setCredentialModal({
             isOpen: true,
-            title: 'Account Provisioned & Invitation Ready',
+            title: result.data.invitationDispatched ? 'Account Provisioned & Invitation Sent' : 'Account Provisioned — Invitation Not Sent',
             fullName: formData.fullName,
             email: formData.email,
             role: formData.loginRole,
-            token: result.data.inviteToken,
-            link,
             actionType: 'invite',
+            invitationDispatched: Boolean(result.data.invitationDispatched),
+            detail: result.data.invitationError,
           });
         } else {
           // Standard personnel-only record creation
@@ -1051,16 +1046,16 @@ export function PeopleAccessPageClient({
       setIsCreateUserModalOpen(false);
       notify('success', `Created login account for ${createUserForm.fullName} (${createUserForm.email})`);
 
-      const inviteLink = `${window.location.origin}/login?invite=${result.data.inviteToken}`;
+      const inviteDispatched = Boolean(result.data.invitationDispatched);
       setCredentialModal({
         isOpen: true,
-        title: 'User Account Created & Invitation Ready',
+        title: inviteDispatched ? 'User Account Created & Invitation Sent' : 'User Account Created — Invitation Not Sent',
         fullName: createUserForm.fullName,
         email: createUserForm.email,
         role: createUserForm.role,
-        token: result.data.inviteToken,
-        link: inviteLink,
         actionType: 'invite',
+        invitationDispatched: inviteDispatched,
+        detail: result.data.invitationError,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to create user account';
@@ -1151,19 +1146,17 @@ export function PeopleAccessPageClient({
       const result = await res.json();
       if (!result.success) throw new Error(result.error);
 
-      const inviteLink = `${window.location.origin}/login?invite=${result.inviteToken}`;
       setCredentialModal({
         isOpen: true,
-        title: 'Invitation Link Regenerated',
+        title: 'Invitation Resent',
         fullName: u.name,
-        email: u.email,
+        email: result.email || u.email,
         role: u.role,
-        token: result.inviteToken,
-        link: inviteLink,
         actionType: 'invite',
+        invitationDispatched: true,
       });
 
-      notify('success', `Fresh invitation link generated for ${u.name}`);
+      notify('success', `Invitation accepted for delivery to ${u.name}`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to resend invite';
       notify('error', msg);
@@ -2838,37 +2831,19 @@ export function PeopleAccessPageClient({
               </div>
             ) : (
               <div>
-                <p style={{ fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: '14px' }}>
-                  The secure single-use access link for <strong>{credentialModal.fullName}</strong> (<code>{credentialModal.email}</code>) has been generated.
-                </p>
-
-                <div style={{ marginBottom: '14px' }}>
-                  <label style={{ fontSize: '11.5px', fontWeight: 600, display: 'block', marginBottom: '4px', color: 'var(--text-secondary)' }}>
-                    Account Activation / Invitation Link:
-                  </label>
-                  <div style={{ display: 'flex', gap: '6px' }}>
-                    <input
-                      type="text"
-                      readOnly
-                      value={credentialModal.link}
-                      style={{ flex: 1, padding: '8px', border: '1px solid var(--border)', borderRadius: '4px', fontSize: '12px', fontFamily: 'monospace', background: '#F8FAFC' }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(credentialModal.link);
-                        notify('success', 'Link copied to clipboard!');
-                      }}
-                      style={{ padding: '8px 12px', borderRadius: '4px', border: 'none', background: 'var(--primary)', color: '#fff', cursor: 'pointer', fontSize: '12px', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                    >
-                      <SvgCopy />
-                      <span>Copy</span>
-                    </button>
+                {credentialModal.invitationDispatched ? (
+                  <p style={{ fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: '14px' }}>
+                    A portal invitation for <strong>{credentialModal.fullName}</strong> (<code>{credentialModal.email}</code>) has been accepted for delivery by the authentication provider. The user will receive a single-use link to set their password.
+                  </p>
+                ) : (
+                  <div style={{ background: '#FEF3C7', border: '1px solid #FCD34D', borderRadius: '6px', padding: '10px 12px', fontSize: '12px', color: '#92400E', lineHeight: 1.6, marginBottom: '14px' }}>
+                    No invitation email was dispatched for <strong>{credentialModal.fullName}</strong> (<code>{credentialModal.email}</code>).
+                    {credentialModal.detail ? <> {credentialModal.detail}</> : null}
                   </div>
-                </div>
+                )}
 
                 <div style={{ background: '#FAFBFD', border: '1px solid var(--border)', borderRadius: '6px', padding: '10px 12px', fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                  <strong>Confidentiality Notice:</strong> Share this link securely with the user. Under platform security policies, passwords and tokens are never emailed in plaintext or retained unencrypted.
+                  <strong>Zero-Exposure Security Standard:</strong> Invitation links are generated and delivered exclusively by the authentication provider to the registered inbox. No tokens or links are shown to administrators. Provider acceptance does not confirm inbox delivery. The account remains in the invited state until a Super Admin activates the membership.
                 </div>
               </div>
             )}

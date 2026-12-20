@@ -321,7 +321,9 @@ async function main() {
 
   await test('app/api/admin/users/route.ts preserves C340 resend-invite auth lookup and C218–C220 fail-closed governance (static check)', () => {
     const usersSrc = fs.readFileSync(path.join(ROOT, 'app/api/admin/users/route.ts'), 'utf8');
-    assert(usersSrc.includes('serviceClient.auth.admin.getUserById(userId)'), 'Must preserve C340 resend-invite authoritative email lookup');
+    const queriesSrc = fs.readFileSync(path.join(ROOT, 'lib/admin/personnel-queries.ts'), 'utf8');
+    assert(usersSrc.includes('resendUserInvitation('), 'Must delegate resend-invite to resendUserInvitation');
+    assert(queriesSrc.includes('serviceClient.auth.admin.getUserById(targetUserId)'), 'Must preserve C340 resend-invite authoritative email lookup in resendUserInvitation');
     assert(usersSrc.includes('executeAtomicSuperAdminGovernance'), 'Must preserve atomic Super Admin governance');
     assert(usersSrc.includes('recordFinanceAuditLogFailClosed'), 'Must preserve fail-closed audit logging');
     assert(!usersSrc.includes('inviteUserByEmail'), 'Must not include stale main provision-invite inviteUserByEmail');

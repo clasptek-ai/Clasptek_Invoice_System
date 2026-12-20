@@ -16,9 +16,9 @@ import {
   reactivateUserAccess,
   executeAtomicSuperAdminGovernance,
   recordFinanceAuditLogFailClosed,
+  resendUserInvitation,
 } from '../../../../lib/admin/personnel-queries';
-import { recordFinanceAuditLog } from '@/lib/finance/queries';
-import { createServerClient, createSupabaseServiceClient } from '@/lib/supabase/server';
+import { createServerClient } from '@/lib/supabase/server';
 import { CANONICAL_TO_DB_ROLE, USER_ROLES, UserRole } from '@/types/auth';
 
 export const dynamic = 'force-dynamic';
@@ -62,7 +62,9 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      message: 'User account created and provisioned successfully.',
+      message: result.data?.invitationDispatched
+        ? 'User account created; invitation accepted for delivery by the authentication provider.'
+        : 'User account created, but no invitation email was dispatched. See invitationError.',
       data: result.data,
     });
   } catch (err: unknown) {
@@ -79,7 +81,7 @@ export async function PATCH(request: NextRequest) {
 
   try {
     const body = await request.json();
-    const { action, userId, role, status, reason, personnelId } = body;
+    const { action, userId, role, status, reason } = body;
 
     if (!userId && action !== 'provision-invite') {
       return NextResponse.json(
@@ -368,45 +370,32 @@ export async function PATCH(request: NextRequest) {
       }
 
       case 'resend-invite': {
-        const serviceClient = createSupabaseServiceClient();
-        const { data: profile } = await serviceClient
-          .from('profiles')
-          .select('email, full_name')
-          .eq('id', userId)
-          .maybeSingle();
+        // FR-03 A1: genuine provider-backed dispatch; no fabricated tokens or links.
+        const inviteRes = await resendUserInvitation(
+          auth.session.tenantId,
+          { id: auth.session.user.id, role: auth.session.role },
+          userId,
+          reason
+        );
 
-        let recipientEmail = profile?.email;
-        if (serviceClient.auth?.admin?.getUserById) {
-          try {
-            const { data: authRes } = await serviceClient.auth.admin.getUserById(userId);
-            if (authRes?.user?.email && authRes.user.email.trim() !== '') {
-              recipientEmail = authRes.user.email.trim();
-            }
-          } catch {
-            // Retain profile email fallback
-          }
+        if (!inviteRes.success) {
+          return NextResponse.json(
+            {
+              success: false,
+              code: inviteRes.code,
+              error: inviteRes.error,
+              invitationDispatched: inviteRes.invitationDispatched ?? false,
+              ...(inviteRes.retryAfterSeconds ? { retryAfterSeconds: inviteRes.retryAfterSeconds } : {}),
+            },
+            { status: inviteRes.status }
+          );
         }
-
-        const inviteToken = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-
-        await recordFinanceAuditLogFailClosed({
-          tenantId: auth.session.tenantId,
-          action: 'INVITATION_RESENT',
-          entityType: 'user',
-          entityId: userId,
-          entityName: profile?.full_name || recipientEmail || 'User',
-          actorId: auth.session.user.id,
-          actorRole: auth.session.role,
-          reason: `Resent portal invitation to ${recipientEmail || userId}`,
-          source: 'people_and_access',
-          newState: { status: 'invited' },
-        });
 
         return NextResponse.json({
           success: true,
-          message: 'Invitation resent successfully.',
-          inviteToken,
-          email: recipientEmail,
+          invitationDispatched: true,
+          message: inviteRes.message,
+          email: inviteRes.email,
         });
       }
 
@@ -447,44 +436,19 @@ export async function PATCH(request: NextRequest) {
       }
 
       case 'provision-invite': {
-        if (!personnelId) {
-          return NextResponse.json(
-            { success: false, error: 'Personnel ID is required to provision invite' },
-            { status: 400 }
-          );
-        }
-
-        const { data: pers } = await supabase
-          .from('personnel')
-          .select('*')
-          .eq('id', personnelId)
-          .eq('tenant_id', auth.session.tenantId)
-          .single();
-
-        if (!pers) {
-          return NextResponse.json({ success: false, error: 'Personnel not found' }, { status: 404 });
-        }
-
-        const inviteToken = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-
-        await recordFinanceAuditLog({
-          tenantId: auth.session.tenantId,
-          action: 'USER_INVITED',
-          entityType: 'personnel',
-          entityId: personnelId,
-          entityName: pers.full_name,
-          actorId: auth.session.user.id,
-          actorRole: auth.session.role,
-          reason: `Generated portal invitation for ${pers.email} (${pers.employee_type})`,
-          source: 'people_and_access',
-        });
-
-        return NextResponse.json({
-          success: true,
-          inviteToken,
-          email: pers.email,
-          fullName: pers.full_name,
-        });
+        // FR-03 A1: The former token-generating stub produced unusable, fabricated links.
+        // Portal invitations are now created exclusively through POST /api/admin/users
+        // (account + membership + provider-dispatched invitation) and resent via
+        // action 'resend-invite'. Fail explicitly rather than report fake success.
+        return NextResponse.json(
+          {
+            success: false,
+            code: 'INVITE_PROVISIONING_RETIRED',
+            error:
+              'Standalone invitation links are no longer issued. Create the portal account via POST /api/admin/users (which dispatches a provider invitation) or use resend-invite for invited accounts.',
+          },
+          { status: 410 }
+        );
       }
 
       default:

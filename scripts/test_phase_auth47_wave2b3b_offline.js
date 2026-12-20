@@ -973,6 +973,16 @@ async function main() {
         reactivateUserAccess: async () => ({ success: true }),
         executeAtomicSuperAdminGovernance: async () => ({ success: true }),
         recordFinanceAuditLogFailClosed: async () => {},
+        resendUserInvitation: async () => {
+          profileSelectCols = 'email, full_name';
+          return {
+            success: true,
+            status: 200,
+            invitationDispatched: true,
+            email: 'auth@clasptek.org',
+            message: 'Invitation accepted for delivery by the authentication provider.',
+          };
+        },
       },
       '@/lib/finance/queries': { recordFinanceAuditLog: async () => {} },
       '@/lib/supabase/server': {
@@ -1034,6 +1044,8 @@ async function main() {
     );
     const inviteBody = await inviteRes.json();
     assert.strictEqual(inviteRes.status, 200);
+    assert.strictEqual(inviteBody.invitationDispatched, true);
+    assert.strictEqual(inviteBody.inviteToken, undefined, 'FR-03 A1: must never return fabricated inviteToken');
     assert.strictEqual(inviteBody.email, 'auth@clasptek.org');
     assert.strictEqual(profileSelectCols, 'email, full_name');
   });

@@ -254,6 +254,25 @@ async function main() {
         auditEntries.push(entry);
         if (auditThrows) throw auditThrows;
       },
+      resendUserInvitation: async (tenantId, actor, targetUserId) => {
+        callOrder.push(`resendUserInvitation:${targetUserId}`);
+        const { data: authRes } = await mockServiceClient.auth.admin.getUserById(targetUserId);
+        const targetEmail = authRes?.user?.email;
+        auditEntries.push({
+          tenantId,
+          action: 'INVITATION_RESENT',
+          entityId: targetUserId,
+          actorId: actor.id,
+          reason: `Invitation to ${targetEmail} accepted for delivery by authentication provider.`,
+        });
+        return {
+          success: true,
+          status: 200,
+          invitationDispatched: true,
+          email: targetEmail,
+          message: 'Invitation accepted for delivery by the authentication provider.',
+        };
+      },
     },
     '@/lib/finance/queries': { recordFinanceAuditLog: async () => {} },
     '@/lib/supabase/server': {
@@ -511,7 +530,10 @@ async function main() {
     const inviteBody = await inviteRes.json();
     assert.strictEqual(inviteRes.status, 200);
     assert.strictEqual(inviteBody.success, true);
+    assert.strictEqual(inviteBody.invitationDispatched, true);
+    assert.strictEqual(inviteBody.inviteToken, undefined, 'FR-03 A1: must never return fabricated inviteToken');
     assert.strictEqual(inviteBody.email, 'auth.official@clasptek.org', 'Must return authoritative Auth email');
+    assert(callOrder.includes('resendUserInvitation:user-invite-1'), 'Must delegate resend-invite to resendUserInvitation');
     assert(callOrder.includes('auth:getUserById:user-invite-1'), 'Must invoke serviceClient.auth.admin.getUserById');
     assert.strictEqual(auditEntries.length, 1);
     assert.strictEqual(auditEntries[0].action, 'INVITATION_RESENT');

@@ -795,6 +795,272 @@ export async function initiateAdminPasswordReset(
   };
 }
 
+// ─── FR-03 A1: Genuine provider-backed invitation dispatch ──────────────────
+
+export const INVITATION_RESEND_COOLDOWN_MS = 60_000;
+const INVITATION_ACTOR_LIMIT = 10;
+const INVITATION_ACTOR_WINDOW_MS = 10 * 60_000;
+const invitationActorBuckets = new Map<string, number[]>();
+
+export function resetInvitationRateLimitForTests(): void {
+  invitationActorBuckets.clear();
+}
+
+function consumeInvitationActorQuota(actorId: string): boolean {
+  const now = Date.now();
+  const recent = (invitationActorBuckets.get(actorId) || []).filter(
+    (t) => t > now - INVITATION_ACTOR_WINDOW_MS
+  );
+  if (recent.length >= INVITATION_ACTOR_LIMIT) {
+    invitationActorBuckets.set(actorId, recent);
+    return false;
+  }
+  recent.push(now);
+  invitationActorBuckets.set(actorId, recent);
+  return true;
+}
+
+function resolveInvitationRedirectUrl(): string {
+  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || 'https://app.clasptek.org').replace(/\/+$/, '');
+  // Invited users land on the secure password-setup screen, which resolves identity
+  // exclusively from the provider-issued session (never from client-supplied email).
+  return `${appUrl}/reset-password`;
+}
+
+/**
+ * Dispatch a Supabase Auth invitation email through the authentication provider.
+ * The provider generates and delivers the single-use link; no token or link is ever
+ * returned to the caller, logged, or persisted by this application.
+ * For an existing, never-confirmed auth user the provider re-sends the invitation;
+ * a confirmed user is rejected by the provider (email_exists).
+ */
+export async function dispatchProviderInvitation(
+  email: string
+): Promise<{ accepted: boolean; error?: string; providerStatus?: number }> {
+  try {
+    const adminClient = activeDeps.createSupabaseServiceClient();
+    if (!adminClient.auth?.admin?.inviteUserByEmail) {
+      return { accepted: false, error: 'Authentication provider invitation API is unavailable.' };
+    }
+    const { error } = await adminClient.auth.admin.inviteUserByEmail(email, {
+      redirectTo: resolveInvitationRedirectUrl(),
+    });
+    if (error) {
+      const status = (error as { status?: number }).status;
+      return { accepted: false, error: error.message || 'Provider rejected invitation request.', providerStatus: status };
+    }
+    return { accepted: true };
+  } catch (err: unknown) {
+    return { accepted: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export interface ResendInvitationResult {
+  success: boolean;
+  status: number;
+  code?: string;
+  error?: string;
+  message?: string;
+  email?: string;
+  invitationDispatched?: boolean;
+  retryAfterSeconds?: number;
+}
+
+/**
+ * FR-03 A1: Resend a genuine portal invitation to an invited (never-activated) member.
+ * - Super Admin authorization is enforced by the calling route.
+ * - Target must hold an 'invited' membership in the caller's tenant (Option B authoritative).
+ * - Uses the authoritative registered Auth email (C340); never personnel/HR email.
+ * - Rejects confirmed/activated auth identities (use password reset instead).
+ * - Duplicate protection: per-target DB-backed cooldown + per-actor in-process quota.
+ * - Success is only reported when the provider accepts the dispatch.
+ */
+export async function resendUserInvitation(
+  tenantId: string,
+  actor: { id: string; role: string },
+  targetUserId: string,
+  reason?: string
+): Promise<ResendInvitationResult> {
+  if (!tenantId || !targetUserId) {
+    return { success: false, status: 400, code: 'INVALID_REQUEST', error: 'Organization context and target user are required.' };
+  }
+
+  const supabase = await activeDeps.createServerClient();
+
+  let membership: { status?: string | null; role?: string | null } | null = null;
+  try {
+    const { data, error } = await supabase
+      .from('tenant_memberships')
+      .select('user_id, status, role')
+      .eq('tenant_id', tenantId)
+      .eq('user_id', targetUserId)
+      .maybeSingle();
+    if (error) {
+      console.error('[resendUserInvitation] Membership lookup failed:', error.message);
+      return { success: false, status: 503, code: 'MEMBERSHIP_LOOKUP_FAILED', error: 'Unable to verify user membership at this time.' };
+    }
+    membership = data;
+  } catch (err: unknown) {
+    console.error('[resendUserInvitation] Membership lookup threw:', err instanceof Error ? err.message : String(err));
+    return { success: false, status: 503, code: 'MEMBERSHIP_LOOKUP_FAILED', error: 'Unable to verify user membership at this time.' };
+  }
+
+  if (!membership) {
+    return { success: false, status: 404, code: 'MEMBERSHIP_NOT_FOUND', error: 'User account not found within this organization.' };
+  }
+
+  if (membership.status !== 'invited') {
+    const hint =
+      membership.status === 'active'
+        ? 'This account is already active. Use the password reset workflow instead.'
+        : 'Invitations can only be resent to accounts in the invited state.';
+    return { success: false, status: 409, code: 'NOT_IN_INVITED_STATE', error: hint };
+  }
+
+  try {
+    const { data: pers, error: persErr } = await supabase
+      .from('personnel')
+      .select('employment_status')
+      .eq('tenant_id', tenantId)
+      .eq('user_id', targetUserId)
+      .maybeSingle();
+    if (persErr) {
+      return { success: false, status: 503, code: 'PERSONNEL_LOOKUP_FAILED', error: 'Unable to verify personnel status at this time.' };
+    }
+    if (pers && ['deactivated', 'terminated', 'suspended'].includes(String(pers.employment_status))) {
+      return { success: false, status: 409, code: 'PERSONNEL_INACTIVE', error: 'Cannot invite a deactivated, suspended or terminated personnel account.' };
+    }
+  } catch {
+    return { success: false, status: 503, code: 'PERSONNEL_LOOKUP_FAILED', error: 'Unable to verify personnel status at this time.' };
+  }
+
+  // Authoritative registered Auth identity (C340). Fail closed if unavailable.
+  const serviceClient = activeDeps.createSupabaseServiceClient();
+  let authUser: { email?: string | null; email_confirmed_at?: string | null; confirmed_at?: string | null; last_sign_in_at?: string | null } | null = null;
+  try {
+    const { data: authRes, error: authErr } = await serviceClient.auth.admin.getUserById(targetUserId);
+    if (authErr || !authRes?.user) {
+      return { success: false, status: 404, code: 'AUTH_IDENTITY_NOT_FOUND', error: 'Authentication identity for this account could not be resolved.' };
+    }
+    authUser = authRes.user;
+  } catch {
+    return { success: false, status: 503, code: 'AUTH_IDENTITY_LOOKUP_FAILED', error: 'Unable to resolve authentication identity at this time.' };
+  }
+
+  const targetEmail = String(authUser?.email || '').trim().toLowerCase();
+  if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+    return { success: false, status: 422, code: 'NO_REGISTERED_EMAIL', error: 'Target account has no registered email address.' };
+  }
+
+  if (authUser?.email_confirmed_at || authUser?.confirmed_at || authUser?.last_sign_in_at) {
+    return {
+      success: false,
+      status: 409,
+      code: 'IDENTITY_ALREADY_CONFIRMED',
+      error: 'This identity has already been confirmed. Invitation resend is not applicable; use the password reset workflow after activating the membership.',
+    };
+  }
+
+  // Per-target cooldown backed by the authoritative audit ledger (survives instance restarts).
+  try {
+    const since = new Date(Date.now() - INVITATION_RESEND_COOLDOWN_MS).toISOString();
+    const { data: recent, error: recentErr } = await supabase
+      .from('finance_audit_log')
+      .select('id, created_at')
+      .eq('tenant_id', tenantId)
+      .eq('entity_id', targetUserId)
+      .eq('action', 'INVITATION_RESENT')
+      .gte('created_at', since)
+      .limit(1);
+    if (recentErr) {
+      return { success: false, status: 503, code: 'COOLDOWN_CHECK_FAILED', error: 'Unable to verify invitation cooldown at this time.' };
+    }
+    if (Array.isArray(recent) && recent.length > 0) {
+      return {
+        success: false,
+        status: 429,
+        code: 'INVITATION_COOLDOWN',
+        error: 'An invitation was sent to this user recently. Please wait before resending.',
+        retryAfterSeconds: Math.ceil(INVITATION_RESEND_COOLDOWN_MS / 1000),
+      };
+    }
+  } catch {
+    return { success: false, status: 503, code: 'COOLDOWN_CHECK_FAILED', error: 'Unable to verify invitation cooldown at this time.' };
+  }
+
+  if (!consumeInvitationActorQuota(actor.id)) {
+    return {
+      success: false,
+      status: 429,
+      code: 'INVITATION_RATE_LIMITED',
+      error: 'Too many invitation requests. Please try again later.',
+      retryAfterSeconds: Math.ceil(INVITATION_ACTOR_WINDOW_MS / 1000),
+    };
+  }
+
+  const dispatch = await dispatchProviderInvitation(targetEmail);
+
+  if (!dispatch.accepted) {
+    try {
+      await recordFinanceAuditLogFailClosed({
+        tenantId,
+        action: 'INVITATION_DISPATCH_FAILED',
+        entityType: 'user',
+        entityId: targetUserId,
+        entityName: targetEmail,
+        actorId: actor.id,
+        actorRole: actor.role,
+        reason: `Invitation dispatch to ${targetEmail} rejected by authentication provider.`,
+        source: 'people_and_access',
+        newState: { status: 'invited', providerStatus: dispatch.providerStatus ?? null },
+      });
+    } catch (auditErr: unknown) {
+      console.error('[resendUserInvitation] Failure audit could not be recorded:', auditErr instanceof Error ? auditErr.message : String(auditErr));
+    }
+    const rateLimited = dispatch.providerStatus === 429;
+    return {
+      success: false,
+      status: rateLimited ? 429 : 502,
+      code: rateLimited ? 'PROVIDER_RATE_LIMITED' : 'INVITATION_DISPATCH_FAILED',
+      error: `Authentication provider rejected the invitation request: ${dispatch.error}`,
+      invitationDispatched: false,
+    };
+  }
+
+  try {
+    await recordFinanceAuditLogFailClosed({
+      tenantId,
+      action: 'INVITATION_RESENT',
+      entityType: 'user',
+      entityId: targetUserId,
+      entityName: targetEmail,
+      actorId: actor.id,
+      actorRole: actor.role,
+      reason: reason || `Invitation to ${targetEmail} accepted for delivery by authentication provider.`,
+      source: 'people_and_access',
+      newState: { status: 'invited', dispatch: 'accepted_by_provider' },
+    });
+  } catch (auditErr: unknown) {
+    console.error('[resendUserInvitation] Audit failed after accepted dispatch:', auditErr instanceof Error ? auditErr.message : String(auditErr));
+    return {
+      success: false,
+      status: 500,
+      code: 'AUDIT_LOG_FAILED_AFTER_DISPATCH',
+      invitationDispatched: true,
+      email: targetEmail,
+      error: 'The invitation was accepted by the authentication provider, but security audit logging failed. Verify the audit trail.',
+    };
+  }
+
+  return {
+    success: true,
+    status: 200,
+    invitationDispatched: true,
+    email: targetEmail,
+    message: 'Invitation accepted for delivery by the authentication provider. Actual inbox delivery is not confirmed by the provider.',
+  };
+}
+
 export interface CreateUserPayload {
   fullName: string;
   email: string;
@@ -834,7 +1100,8 @@ export async function createOrLinkUserAccount(
     email: string;
     role: UserRole;
     status: string;
-    inviteToken: string;
+    invitationDispatched: boolean;
+    invitationError?: string;
   };
 }> {
   const supabase = await activeDeps.createServerClient();
@@ -1096,9 +1363,21 @@ export async function createOrLinkUserAccount(
     return { success: false, error: `Failed to create membership: ${memErr.message}` };
   }
 
-  const inviteToken = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  // 4. Genuine provider-backed invitation (FR-03 A1). Only newly created, never-confirmed
+  // identities receive an invitation; linked existing identities keep their credentials.
+  let invitationDispatched = false;
+  let invitationError: string | undefined;
+  if (createdAuthUserId) {
+    const dispatch = await dispatchProviderInvitation(normalizedEmail);
+    invitationDispatched = dispatch.accepted;
+    if (!dispatch.accepted) {
+      invitationError = `Invitation email was not accepted by the authentication provider: ${dispatch.error}. Use Resend Invite once the issue is resolved.`;
+    }
+  } else {
+    invitationError = 'Existing identity linked; no invitation email was sent.';
+  }
 
-  // 4. Record fail-closed audit log
+  // 5. Record fail-closed audit log
   await recordFinanceAuditLogFailClosed({
     tenantId,
     action: 'ACCOUNT_CREATED',
@@ -1115,6 +1394,7 @@ export async function createOrLinkUserAccount(
       employeeId: linkedPersonnel.employee_id,
       personnelId: linkedPersonnel.id,
       status: 'invited',
+      invitationDispatch: invitationDispatched ? 'accepted_by_provider' : 'not_dispatched',
     },
   });
 
@@ -1128,7 +1408,8 @@ export async function createOrLinkUserAccount(
       email: normalizedEmail,
       role,
       status: 'invited',
-      inviteToken,
+      invitationDispatched,
+      ...(invitationError ? { invitationError } : {}),
     },
   };
 }

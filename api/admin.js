@@ -457,12 +457,22 @@ async function handleProvisionUser(req, res, body) {
   const email = body.email;
   const password = body.password;
   const fullName = body.fullName || body.full_name;
+  const firstName = body.firstName || body.first_name || null;
+  const lastName = body.lastName || body.last_name || null;
   const role = body.role || body.user_role;
   const employeeType = body.employeeType || body.employee_type;
   const department = body.department;
-  const designation = body.designation || body.job_title;
-  const monthlySalary = body.monthlySalary !== undefined ? body.monthlySalary : body.basic_pay;
-  const hourlyRate = body.hourlyRate !== undefined ? body.hourlyRate : body.facilitator_rate;
+  const jobTitle = body.jobTitle || body.job_title || body.designation;
+  const rawEmploymentStatus = body.employmentStatus || body.employment_status || 'active';
+  const rawCompensationType = body.compensationType || body.compensation_type;
+  const basicPayRaw = body.basicPay !== undefined ? body.basicPay : (body.basic_pay !== undefined ? body.basic_pay : body.monthlySalary);
+  const facilitatorRateRaw = body.facilitatorRate !== undefined ? body.facilitatorRate : (body.facilitator_rate !== undefined ? body.facilitator_rate : body.hourlyRate);
+  const rateType = body.rateType || body.rate_type || null;
+  const dateJoined = body.dateJoined || body.date_joined || new Date().toISOString().slice(0, 10);
+  const bankName = body.bankName || body.bank_name || null;
+  const accountName = body.accountName || body.account_name || null;
+  const accountNumber = body.accountNumber || body.account_number || null;
+  const notes = body.notes || null;
   const phone = body.phone;
   const requestedEmployeeId = body.employeeId || body.employee_id;
 
@@ -494,6 +504,34 @@ async function handleProvisionUser(req, res, body) {
     res.statusCode = 400;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({ error: `Validation Error: Invalid employeeType "${employeeType}". Allowed: ${allowedTypes.join(', ')}` }));
+  }
+
+  const allowedEmploymentStatuses = ['active', 'on_leave', 'suspended', 'deactivated', 'terminated'];
+  const normalizedEmploymentStatus = String(rawEmploymentStatus || 'active').trim().toLowerCase();
+  if (!allowedEmploymentStatuses.includes(normalizedEmploymentStatus)) {
+    res.statusCode = 400;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ error: `Validation Error: Invalid employmentStatus "${rawEmploymentStatus}". Allowed: ${allowedEmploymentStatuses.join(', ')}` }));
+  }
+
+  const allowedCompTypes = ['salaried', 'per_session', 'per_hour', 'per_class', 'per_programme', 'fixed_contract'];
+  const normalizedCompType = String(
+    rawCompensationType || (normalizedType === 'facilitator' ? 'per_session' : 'salaried')
+  ).trim().toLowerCase();
+  if (!allowedCompTypes.includes(normalizedCompType)) {
+    res.statusCode = 400;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ error: `Validation Error: Invalid compensationType "${rawCompensationType}". Allowed: ${allowedCompTypes.join(', ')}` }));
+  }
+
+  const basicPayNum = basicPayRaw !== undefined && basicPayRaw !== null && basicPayRaw !== '' ? Number(basicPayRaw) : 0;
+  const facilitatorRateNum = facilitatorRateRaw !== undefined && facilitatorRateRaw !== null && facilitatorRateRaw !== ''
+    ? Number(facilitatorRateRaw)
+    : (normalizedType === 'facilitator' ? 15000 : 0);
+  if (!Number.isFinite(basicPayNum) || basicPayNum < 0 || !Number.isFinite(facilitatorRateNum) || facilitatorRateNum < 0) {
+    res.statusCode = 400;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ error: 'Validation Error: basicPay and facilitatorRate must be non-negative numbers.' }));
   }
 
   const passCheck = validatePasswordPolicy(password);
@@ -695,15 +733,26 @@ async function handleProvisionUser(req, res, body) {
         tenant_id: authoritativeTenantId,
         user_id: createdAuthUser.id,
         employee_id: allocatedEmployeeId,
+        first_name: firstName ? String(firstName).trim() : null,
+        last_name: lastName ? String(lastName).trim() : null,
         full_name: fullName.trim(),
         email: normalizedEmail,
         phone: phone ? phone.trim() : null,
         employee_type: normalizedType,
-        designation: designation ? designation.trim() : (normalizedType === 'facilitator' ? 'Facilitator' : 'Staff Member'),
-        department: department ? department.trim() : 'Operations',
-        monthly_salary: monthlySalary ? Number(monthlySalary) : 0,
-        hourly_rate: hourlyRate ? Number(hourlyRate) : (normalizedType === 'facilitator' ? 15000 : 0),
-        status: 'active'
+        department: department ? department.trim() : (normalizedType === 'facilitator' ? 'Academic Delivery' : 'Operations'),
+        job_title: jobTitle ? String(jobTitle).trim() : (normalizedType === 'facilitator' ? 'Facilitator' : 'Staff Member'),
+        employment_status: normalizedEmploymentStatus,
+        date_joined: dateJoined ? String(dateJoined).trim() : null,
+        bank_name: bankName ? String(bankName).trim() : null,
+        account_name: accountName ? String(accountName).trim() : fullName.trim(),
+        account_number: accountNumber ? String(accountNumber).trim() : null,
+        compensation_type: normalizedCompType,
+        basic_pay: basicPayNum,
+        facilitator_rate: facilitatorRateNum,
+        rate_type: rateType ? String(rateType).trim() : 'session',
+        notes: notes ? String(notes).trim() : null,
+        created_at: nowIso,
+        updated_at: nowIso
       }
     );
 
