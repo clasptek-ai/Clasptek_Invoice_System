@@ -1035,6 +1035,9 @@ async function main() {
               return { status: 200, body: [{ tenant_id: TENANT_A, role: 'SUPER_ADMIN', status: 'active' }] };
             }
             if (url.includes('/rest/v1/profiles') && opts.method === 'GET') return { status: 200, body: [] };
+            if (url.includes('/rest/v1/idempotency_keys') && opts.method === 'GET') return { status: 200, body: [] };
+            if (url.includes('/rest/v1/idempotency_keys') && opts.method === 'POST') return { status: 201, body: [{}] };
+            if (url.includes('/rest/v1/idempotency_keys') && opts.method === 'DELETE') return { status: 204, body: '' };
             if (url.includes('/auth/v1/admin/users') && opts.method === 'POST') {
               return { status: 422, body: { error_code: 'email_exists', msg: 'A user with this email address has already been registered' } };
             }
@@ -1052,7 +1055,7 @@ async function main() {
             {
               method: 'POST',
               url: '/api/admin/provision-user',
-              headers: { authorization: 'Bearer hdr.pay.sig' },
+              headers: { authorization: 'Bearer hdr.pay.sig', 'x-idempotency-key': 'fr04b-b4-1-gotrue-422' },
               body: {
                 email: 'existing.page2@clasptek.org',
                 password: 'StrongPassword123!',
@@ -1066,7 +1069,11 @@ async function main() {
           assert.strictEqual(res.statusCode, 409);
           assert.strictEqual(res.getJson().code, 'USER_EXISTS');
           assert.strictEqual(calls.some((c) => c.startsWith('GET ') && c.includes('/auth/v1/admin/users')), false);
-          assert.strictEqual(calls.some((c) => c.startsWith('DELETE ')), false, 'Must NEVER delete pre-existing users');
+          assert.strictEqual(
+            calls.some((c) => c.startsWith('DELETE ') && !c.includes('/rest/v1/idempotency_keys')),
+            false,
+            'Must NEVER delete pre-existing users, profiles, or personnel'
+          );
           assert.strictEqual(calls.some((c) => c.includes('personnel_id_sequence')), false, 'Duplicate email must not burn employee ID sequence');
         } finally {
           adminHandler.setTestHttpsInterceptor(null);
@@ -1179,7 +1186,7 @@ async function main() {
             {
               method: 'POST',
               url: '/api/admin/provision-user',
-              headers: { authorization: 'Bearer hdr.pay.sig' },
+              headers: { authorization: 'Bearer hdr.pay.sig', 'x-idempotency-key': 'fr04b-b4-2-quarantine' },
               body: { email: 'quarantine@clasptek.org', password: 'StrongPassword123!', fullName: 'Quarantine User', role: 'STAFF' },
             },
             resB

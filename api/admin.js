@@ -541,37 +541,14 @@ async function handleProvisionUser(req, res, body) {
     return res.end(JSON.stringify({ error: `Validation Error: ${passCheck.message}` }));
   }
 
-  // Pre-check for duplicate email in public.profiles (M1 D5: service_role SELECT allowed)
-  let existingProfile = null;
-  try {
-    const profLookup = await httpsRequest(
-      `${supabaseUrl}/rest/v1/profiles?email=eq.${encodeURIComponent(normalizedEmail)}&select=id,email`,
-      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
-    );
-    if (profLookup.status === 200 && Array.isArray(profLookup.body) && profLookup.body.length > 0) {
-      existingProfile = profLookup.body[0];
-    }
-  } catch (err) {
-    res.statusCode = 503;
-    res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: 'Unable to verify existing user identity at this time.', code: 'IDENTITY_LOOKUP_FAILED' }));
-  }
-
-  if (existingProfile) {
-    res.statusCode = 409;
-    res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({
-      error: `A user account with email "${normalizedEmail}" already exists in the system.`,
-      code: 'USER_EXISTS'
-    }));
-  }
-
   // FR-04B.4 (FR-Q-D08): Removed the unpaginated GET /auth/v1/admin/users pre-check
   // (which only scanned page 1 of GoTrue users). Authoritative email uniqueness is
   // enforced by GoTrue POST /auth/v1/admin/users (HTTP 422 / email_exists -> 409 USER_EXISTS)
   // and database unique constraints without exposing or deleting pre-existing users.
-
-  // Durable operation identity & optional caller idempotency reservation
+  //
+  // FR-08 Section 8: Mandatory durable operation idempotency key bound to actor, tenant,
+  // and normalized request. Evaluated BEFORE profiles pre-check so retries of COMPLETED
+  // or UNCERTAIN operations return safe replay/in-progress status rather than USER_EXISTS.
   const rawIdempotencyKey =
     req.headers['x-idempotency-key'] ||
     req.headers['X-Idempotency-Key'] ||
@@ -579,83 +556,153 @@ async function handleProvisionUser(req, res, body) {
     body.idempotency_key ||
     null;
 
+  if (rawIdempotencyKey === null || rawIdempotencyKey === undefined || String(rawIdempotencyKey).trim() === '') {
+    res.statusCode = 400;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: 'Validation Error: X-Idempotency-Key header is required for user provisioning.',
+      code: 'IDEMPOTENCY_KEY_REQUIRED'
+    }));
+  }
+
+  const normalizedIdempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
   if (
-    rawIdempotencyKey !== null &&
-    (typeof rawIdempotencyKey !== 'string' ||
-      rawIdempotencyKey.trim().length < 4 ||
-      rawIdempotencyKey.trim().length > 128)
+    normalizedIdempotencyKey.length < 8 ||
+    normalizedIdempotencyKey.length > 128 ||
+    !/^[A-Za-z0-9._:-]+$/.test(normalizedIdempotencyKey)
   ) {
     res.statusCode = 400;
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify({
-      error: 'Validation Error: Idempotency key must be a string between 4 and 128 characters.',
+      error: 'Validation Error: X-Idempotency-Key must be 8-128 characters (A-Z, a-z, 0-9, ".", "_", ":", "-").',
       code: 'INVALID_IDEMPOTENCY_KEY'
     }));
   }
 
-  const normalizedIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.trim() : null;
-  const operationId = normalizedIdempotencyKey
-    ? `idemp_prov_${authoritativeTenantId}_${crypto.createHash('sha256').update(normalizedIdempotencyKey).digest('hex').slice(0, 32)}`
-    : `prov_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const keyHash = crypto.createHash('sha256').update(normalizedIdempotencyKey).digest('hex');
+  const actorHash = crypto.createHash('sha256').update(String(callerUser.id)).digest('hex').slice(0, 16);
+  const requestHash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify({
+      email: normalizedEmail,
+      fullName: fullName.trim(),
+      role: normalizedRole,
+      employeeType: normalizedType,
+      employeeId: requestedEmployeeId ? String(requestedEmployeeId).trim() : null
+    }))
+    .digest('hex')
+    .slice(0, 24);
+  const operationId = `idemp_prov_${authoritativeTenantId}_${keyHash.slice(0, 32)}`;
+  const buildOpRecord = (state, extra = '') =>
+    `actor:${actorHash}|req:${requestHash}|state:${state}${extra}`;
+  const parseOpRecord = (raw) => {
+    const out = {};
+    for (const part of String(raw || '').split('|')) {
+      const idx = part.indexOf(':');
+      if (idx > 0) out[part.slice(0, idx)] = part.slice(idx + 1);
+    }
+    return out;
+  };
+  const respondForExistingOp = (existingRow) => {
+    const parsed = parseOpRecord(existingRow && existingRow.resource_id);
+    if (!parsed.actor || !parsed.req) {
+      res.statusCode = 409;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'Duplicate provisioning operation detected for this idempotency key.',
+        code: 'DUPLICATE_PROVISION_OPERATION',
+        operationId
+      }));
+    }
+    if (parsed.actor !== actorHash) {
+      res.statusCode = 409;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'Idempotency key conflict: key is already bound to a different administrator.',
+        code: 'IDEMPOTENCY_KEY_CONFLICT',
+        operationId
+      }));
+    }
+    if (parsed.req !== requestHash) {
+      res.statusCode = 409;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'Idempotency key conflict: key was already used with different provisioning parameters.',
+        code: 'IDEMPOTENCY_KEY_CONFLICT',
+        operationId
+      }));
+    }
+    if (parsed.state === 'COMPLETED') {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        success: true,
+        idempotentReplay: true,
+        operationId,
+        message: 'Provisioning operation previously completed for this idempotency key.',
+        personnel: parsed.pers ? { id: parsed.pers } : null,
+        user: parsed.user ? { id: parsed.user, email: normalizedEmail, role: normalizedRole, tenantId: authoritativeTenantId } : null
+      }));
+    }
+    res.statusCode = 409;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: parsed.state === 'UNCERTAIN'
+        ? 'Previous provisioning attempt with this idempotency key had an uncertain authentication-provider outcome. Reconcile before retrying.'
+        : 'A provisioning operation with this idempotency key is already in progress.',
+      code: 'PROVISION_IN_PROGRESS_OR_UNCERTAIN',
+      operationId,
+      operationState: parsed.state || 'RESERVED'
+    }));
+  };
 
   let createdOpReservationByThisOp = false;
-  if (normalizedIdempotencyKey) {
-    try {
-      const existingOp = await httpsRequest(
+  try {
+    const existingOp = await httpsRequest(
+      `${supabaseUrl}/rest/v1/idempotency_keys?tenant_id=eq.${authoritativeTenantId}&id=eq.${encodeURIComponent(operationId)}&select=id,resource_id`,
+      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
+    );
+    if (existingOp.status === 200 && Array.isArray(existingOp.body) && existingOp.body.length > 0) {
+      return respondForExistingOp(existingOp.body[0]);
+    }
+
+    const opReserveRes = await httpsRequest(
+      `${supabaseUrl}/rest/v1/idempotency_keys`,
+      {
+        method: 'POST',
+        headers: {
+          'apikey': secretKey,
+          'Authorization': `Bearer ${secretKey}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'return=representation'
+        }
+      },
+      {
+        id: operationId,
+        tenant_id: authoritativeTenantId,
+        idempotency_key: `provision_user_${keyHash}`,
+        resource_type: 'provision_user_operation',
+        resource_id: buildOpRecord('RESERVED', `|email:${normalizedEmail}`)
+      }
+    );
+
+    if (opReserveRes.status === 409) {
+      const winnerRes = await httpsRequest(
         `${supabaseUrl}/rest/v1/idempotency_keys?tenant_id=eq.${authoritativeTenantId}&id=eq.${encodeURIComponent(operationId)}&select=id,resource_id`,
         { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
       );
-      if (existingOp.status === 200 && Array.isArray(existingOp.body) && existingOp.body.length > 0) {
-        res.statusCode = 409;
-        res.setHeader('Content-Type', 'application/json');
-        return res.end(JSON.stringify({
-          error: 'Duplicate provisioning operation detected for this idempotency key.',
-          code: 'DUPLICATE_PROVISION_OPERATION',
-          operationId,
-          existingResourceId: existingOp.body[0].resource_id || null
-        }));
+      if (winnerRes.status === 200 && Array.isArray(winnerRes.body) && winnerRes.body.length > 0) {
+        return respondForExistingOp(winnerRes.body[0]);
       }
-
-      const opReserveRes = await httpsRequest(
-        `${supabaseUrl}/rest/v1/idempotency_keys`,
-        {
-          method: 'POST',
-          headers: {
-            'apikey': secretKey,
-            'Authorization': `Bearer ${secretKey}`,
-            'Content-Type': 'application/json',
-            'Prefer': 'return=representation'
-          }
-        },
-        {
-          id: operationId,
-          tenant_id: authoritativeTenantId,
-          idempotency_key: `provision_user_${crypto.createHash('sha256').update(normalizedIdempotencyKey).digest('hex')}`,
-          resource_type: 'provision_user_operation',
-          resource_id: normalizedEmail
-        }
-      );
-
-      if (opReserveRes.status === 409) {
-        res.statusCode = 409;
-        res.setHeader('Content-Type', 'application/json');
-        return res.end(JSON.stringify({
-          error: 'Duplicate provisioning operation detected for this idempotency key.',
-          code: 'DUPLICATE_PROVISION_OPERATION',
-          operationId
-        }));
-      }
-      if (opReserveRes.status >= 400) {
-        res.statusCode = 503;
-        res.setHeader('Content-Type', 'application/json');
-        return res.end(JSON.stringify({
-          error: 'Unable to reserve durable provisioning operation identity at this time.',
-          code: 'OPERATION_RESERVATION_FAILED',
-          operationId
-        }));
-      }
-      createdOpReservationByThisOp = true;
-    } catch (err) {
+      res.statusCode = 409;
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({
+        error: 'Duplicate provisioning operation detected for this idempotency key.',
+        code: 'DUPLICATE_PROVISION_OPERATION',
+        operationId
+      }));
+    }
+    if (opReserveRes.status >= 400) {
       res.statusCode = 503;
       res.setHeader('Content-Type', 'application/json');
       return res.end(JSON.stringify({
@@ -664,7 +711,34 @@ async function handleProvisionUser(req, res, body) {
         operationId
       }));
     }
+    createdOpReservationByThisOp = true;
+  } catch (err) {
+    res.statusCode = 503;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: 'Unable to reserve durable provisioning operation identity at this time.',
+      code: 'OPERATION_RESERVATION_FAILED',
+      operationId
+    }));
   }
+
+  const updateOpState = async (state, extra = '') => {
+    try {
+      await httpsRequest(
+        `${supabaseUrl}/rest/v1/idempotency_keys?id=eq.${encodeURIComponent(operationId)}&tenant_id=eq.${authoritativeTenantId}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'apikey': secretKey,
+            'Authorization': `Bearer ${secretKey}`,
+            'Content-Type': 'application/json',
+            'Prefer': 'return=minimal'
+          }
+        },
+        { resource_id: buildOpRecord(state, extra) }
+      );
+    } catch (_) {}
+  };
 
   const releaseOpReservationIfOwned = async () => {
     if (!createdOpReservationByThisOp) return;
@@ -676,6 +750,34 @@ async function handleProvisionUser(req, res, body) {
       createdOpReservationByThisOp = false;
     } catch (_) {}
   };
+
+  // Pre-check for duplicate email in public.profiles (M1 D5: service_role SELECT allowed)
+  // Runs AFTER durable idempotency check so COMPLETED/UNCERTAIN retries never mask as USER_EXISTS.
+  let existingProfile = null;
+  try {
+    const profLookup = await httpsRequest(
+      `${supabaseUrl}/rest/v1/profiles?email=eq.${encodeURIComponent(normalizedEmail)}&select=id,email`,
+      { method: 'GET', headers: { 'apikey': secretKey, 'Authorization': `Bearer ${secretKey}` } }
+    );
+    if (profLookup.status === 200 && Array.isArray(profLookup.body) && profLookup.body.length > 0) {
+      existingProfile = profLookup.body[0];
+    }
+  } catch (err) {
+    await releaseOpReservationIfOwned();
+    res.statusCode = 503;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({ error: 'Unable to verify existing user identity at this time.', code: 'IDENTITY_LOOKUP_FAILED' }));
+  }
+
+  if (existingProfile) {
+    await releaseOpReservationIfOwned();
+    res.statusCode = 409;
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      error: `A user account with email "${normalizedEmail}" already exists in the system.`,
+      code: 'USER_EXISTS'
+    }));
+  }
 
   // Step 1: Create genuine auth user (track strictly whether created by THIS operation — DEC-H10C-07)
   let createdAuthUser = null;
@@ -699,12 +801,23 @@ async function handleProvisionUser(req, res, body) {
     );
 
     if (createAuthRes.status >= 400 || !createAuthRes.body || !createAuthRes.body.id) {
-      await releaseOpReservationIfOwned();
       const errMsg = createAuthRes.body?.msg || createAuthRes.body?.message || 'Failed to create user in authentication directory.';
       const isDuplicateIdentity =
         createAuthRes.status === 422 ||
         createAuthRes.body?.error_code === 'email_exists' ||
         /already registered|already been registered|email_exists|duplicate/i.test(String(errMsg));
+      if (createAuthRes.status >= 500) {
+        // Uncertain provider outcome on 5xx: preserve reservation so retry cannot duplicate Auth users
+        await updateOpState('UNCERTAIN', `|email:${normalizedEmail}`);
+        res.statusCode = 504;
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({
+          error: 'Authentication provider returned an indeterminate server error. Reservation retained to prevent duplicate provisioning; reconcile before retrying.',
+          code: 'AUTH_PROVISION_UNCERTAIN',
+          operationId
+        }));
+      }
+      await releaseOpReservationIfOwned();
       const statusCode = isDuplicateIdentity ? 409 : 500;
       res.statusCode = statusCode;
       res.setHeader('Content-Type', 'application/json');
@@ -720,10 +833,15 @@ async function handleProvisionUser(req, res, body) {
     createdAuthUser = createAuthRes.body;
     createdAuthUserByThisOp = true;
   } catch (err) {
-    await releaseOpReservationIfOwned();
-    res.statusCode = 500;
+    // Uncertain network/timeout outcome: NEVER delete the durable reservation!
+    await updateOpState('UNCERTAIN', `|email:${normalizedEmail}`);
+    res.statusCode = 504;
     res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({ error: `Auth API communication error: ${err.message}`, operationId }));
+    return res.end(JSON.stringify({
+      error: `Auth API communication error (${err.message}); operation reservation retained to prevent duplicate provisioning.`,
+      code: 'AUTH_PROVISION_UNCERTAIN',
+      operationId
+    }));
   }
 
   // Safe compensation helper (DEC-H10C-07 & FR-04B.4):
@@ -1100,6 +1218,9 @@ async function handleProvisionUser(req, res, body) {
       reconciliationRequired: rbErrs.length > 0
     }));
   }
+
+  // Mark durable idempotency record COMPLETED (enables safe replay on network drops)
+  await updateOpState('COMPLETED', `|user:${createdAuthUser.id}|pers:${personnelId}`);
 
   res.statusCode = 201;
   res.setHeader('Content-Type', 'application/json');

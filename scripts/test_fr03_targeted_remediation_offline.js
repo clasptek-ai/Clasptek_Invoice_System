@@ -483,7 +483,7 @@ async function main() {
       const req = {
         method: 'POST',
         url: '/api/admin/provision-user',
-        headers: { authorization: 'Bearer hdr.payload.sig', 'content-type': 'application/json' },
+        headers: { authorization: 'Bearer hdr.payload.sig', 'content-type': 'application/json', 'x-idempotency-key': 'fr03-a3-1-canonical-key' },
         body: {
           email: 'fac@clasptek.org',
           password: 'StrongPassword123!',

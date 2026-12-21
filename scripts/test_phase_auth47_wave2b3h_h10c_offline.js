@@ -309,7 +309,7 @@ async function main() {
 
     const { req, res } = createMockReqRes({
       url: '/api/admin/provision-user',
-      headers: { authorization: `Bearer ${FAKE_JWT}` },
+      headers: { authorization: `Bearer ${FAKE_JWT}`, 'x-idempotency-key': 'h10c-prov-valid-key' },
       body: validProvBody
     });
     await adminHandler(req, res);
@@ -331,7 +331,7 @@ async function main() {
       if (url.includes('/rest/v1/tenant_memberships')) return { status: 200, body: [{ tenant_id: TENANT_A, role: 'STAFF', status: 'active' }] };
       throw new Error(`Unexpected ${url}`);
     });
-    const r1 = createMockReqRes({ url: '/api/admin/provision-user', headers: { authorization: `Bearer ${FAKE_JWT}` }, body: validProvBody });
+    const r1 = createMockReqRes({ url: '/api/admin/provision-user', headers: { authorization: `Bearer ${FAKE_JWT}`, 'x-idempotency-key': 'h10c-prov-11-staff' }, body: validProvBody });
     await adminHandler(r1.req, r1.res);
     assert.strictEqual(r1.res.statusCode, 403);
 
@@ -344,7 +344,7 @@ async function main() {
       if (url.includes('/auth/v1/admin/users/') && opts.method === 'DELETE') authDeleteCalled = true;
       return { status: 200, body: [] };
     });
-    const r2 = createMockReqRes({ url: '/api/admin/provision-user', headers: { authorization: `Bearer ${FAKE_JWT}` }, body: validProvBody });
+    const r2 = createMockReqRes({ url: '/api/admin/provision-user', headers: { authorization: `Bearer ${FAKE_JWT}`, 'x-idempotency-key': 'h10c-prov-11-exists' }, body: validProvBody });
     await adminHandler(r2.req, r2.res);
     assert.strictEqual(r2.res.statusCode, 409);
     assert.strictEqual(authDeleteCalled, false);
@@ -373,7 +373,7 @@ async function main() {
 
     const { req, res } = createMockReqRes({
       url: '/api/admin/provision-user',
-      headers: { authorization: `Bearer ${FAKE_JWT}` },
+      headers: { authorization: `Bearer ${FAKE_JWT}`, 'x-idempotency-key': 'h10c-prov-valid-key' },
       body: validProvBody
     });
     await adminHandler(req, res);
@@ -399,7 +399,7 @@ async function main() {
       if (url.includes(`/auth/v1/admin/users/${USER_NEW}`) && opts.method === 'DELETE') { authRolledBack = true; return { status: 204, body: '' }; }
       return { status: 200, body: [] };
     });
-    const rProf = createMockReqRes({ url: '/api/admin/provision-user', headers: { authorization: `Bearer ${FAKE_JWT}` }, body: validProvBody });
+    const rProf = createMockReqRes({ url: '/api/admin/provision-user', headers: { authorization: `Bearer ${FAKE_JWT}`, 'x-idempotency-key': 'h10c-prov-12b-prof' }, body: validProvBody });
     await adminHandler(rProf.req, rProf.res);
     assert.strictEqual(rProf.res.statusCode, 500);
     assert.strictEqual(rProf.res.getJson().code, 'PROFILE_SYNC_FAILED');
@@ -421,7 +421,7 @@ async function main() {
       if (url.includes('/rest/v1/finance_audit_log') && opts.method === 'POST') return { status: 403, body: { message: 'audit denied' } };
       return { status: 200, body: [] };
     });
-    const rAud = createMockReqRes({ url: '/api/admin/provision-user', headers: { authorization: `Bearer ${FAKE_JWT}` }, body: validProvBody });
+    const rAud = createMockReqRes({ url: '/api/admin/provision-user', headers: { authorization: `Bearer ${FAKE_JWT}`, 'x-idempotency-key': 'h10c-prov-12b-aud' }, body: validProvBody });
     await adminHandler(rAud.req, rAud.res);
     assert.strictEqual(rAud.res.statusCode, 500);
     assert.strictEqual(rAud.res.getJson().code, 'AUDIT_LOG_FAILED_AFTER_PROVISION');

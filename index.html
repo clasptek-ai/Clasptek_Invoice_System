@@ -41604,11 +41604,19 @@ function renderAddStaffModal(container) {
       saveBtn.innerHTML = '&#x23F3; Provisioning Staff Account...';
       errEl.style.display = 'none';
 
+      const provSigStaff = 'staff:' + String(email || '').trim().toLowerCase() + ':' + String(userRole || '').trim() + ':' + String(fullName || '').trim();
+      if (!window.__clasptekProvKeys) window.__clasptekProvKeys = {};
+      if (!window.__clasptekProvKeys.staff || window.__clasptekProvKeys.staff.sig !== provSigStaff) {
+        const rnd = (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID() : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12));
+        window.__clasptekProvKeys.staff = { sig: provSigStaff, key: 'ui-staff-' + rnd };
+      }
+      const staffIdempKey = window.__clasptekProvKeys.staff.key;
       const res = await fetch('/api/admin/provision-user', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${userToken}`
+          'Authorization': `Bearer ${userToken}`,
+          'X-Idempotency-Key': staffIdempKey
         },
         body: JSON.stringify({
           employee_type: 'staff',
@@ -41656,6 +41664,7 @@ function renderAddStaffModal(container) {
         }
       }
 
+      if (window.__clasptekProvKeys) delete window.__clasptekProvKeys.staff;
       await logAudit('CREATE_STAFF_PERSONNEL', 'personnel', result.personnel.id, `Provisioned staff ${fullName} (${result.personnel.employee_id})`);
       await loadAll();
 
@@ -41846,11 +41855,19 @@ function renderAddFacilitatorModal(container) {
       saveBtn.innerHTML = '&#x23F3; Provisioning Facilitator Account...';
       errEl.style.display = 'none';
 
+      const provSigFac = 'fac:' + String(email || '').trim().toLowerCase() + ':Facilitator:' + String(name || '').trim();
+      if (!window.__clasptekProvKeys) window.__clasptekProvKeys = {};
+      if (!window.__clasptekProvKeys.fac || window.__clasptekProvKeys.fac.sig !== provSigFac) {
+        const rnd = (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID() : (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12));
+        window.__clasptekProvKeys.fac = { sig: provSigFac, key: 'ui-fac-' + rnd };
+      }
+      const facIdempKey = window.__clasptekProvKeys.fac.key;
       const res = await fetch('/api/admin/provision-user', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${userToken}`
+          'Authorization': `Bearer ${userToken}`,
+          'X-Idempotency-Key': facIdempKey
         },
         body: JSON.stringify({
           employee_type: 'facilitator',
@@ -41898,6 +41915,7 @@ function renderAddFacilitatorModal(container) {
         }
       }
 
+      if (window.__clasptekProvKeys) delete window.__clasptekProvKeys.fac;
       await logAudit('CREATE_FACILITATOR_PERSONNEL', 'personnel', result.personnel.id, `Provisioned facilitator ${name} (${result.personnel.employee_id})`);
       await loadAll();
 

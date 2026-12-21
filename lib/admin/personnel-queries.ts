@@ -2028,12 +2028,14 @@ export async function reactivateUserAccess(
 
   const supabase = await activeDeps.createServerClient();
 
-  // 1. Restore tenant membership status to active (tenant-scoped; never touches public.profiles)
+  // 1. Restore tenant membership status to active strictly from 'suspended'
+  //    (FR-08 Section 9: prevents premature activation of unactivated 'invited' provisioning rows)
   const { data: updatedMembership, error: memErr } = await supabase
     .from('tenant_memberships')
     .update({ status: 'active', updated_at: new Date().toISOString() })
     .eq('user_id', userId)
     .eq('tenant_id', tenantId)
+    .eq('status', 'suspended')
     .select('user_id, status')
     .maybeSingle();
 
@@ -2043,7 +2045,10 @@ export async function reactivateUserAccess(
   }
 
   if (!updatedMembership) {
-    return { success: false, error: 'User membership not found within this organization.' };
+    return {
+      success: false,
+      error: 'Only suspended memberships within this organization can be reactivated.',
+    };
   }
 
   // 2. Fail-closed audit logging
