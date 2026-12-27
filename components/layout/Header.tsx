@@ -86,61 +86,65 @@ export function Header({ onOpenMobileSidebar }: HeaderProps) {
         </form>
       </div>
 
-      {/* Topbar Right: Role Badge + User Info + Sign Out */}
+      {/* Topbar Right: Role Badge + User Info + Sign Out (rendered only when authenticated with resolved role) */}
       <div className="cp-topbar-right">
-        <div className="cp-role-tag">
-          <span
-            className="cp-pill paid"
-            style={{
-              fontSize: '10.5px',
-              padding: '2px 8px',
-              borderRadius: '9999px',
-              fontWeight: 700,
-              letterSpacing: '0.4px',
-            }}
-          >
-            {(role ?? 'STAFF').toUpperCase()}
-          </span>
-          <span
-            style={{
-              color: 'var(--text-secondary)',
-              fontSize: '11.5px',
-              fontWeight: 500,
-              maxWidth: '160px',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-            title={user?.full_name ?? user?.email ?? 'User'}
-          >
-            {user?.full_name ?? user?.email ?? 'User'}
-          </span>
-        </div>
+        {user && role ? (
+          <div className="cp-role-tag">
+            <span
+              className="cp-pill paid"
+              style={{
+                fontSize: '10.5px',
+                padding: '2px 8px',
+                borderRadius: '9999px',
+                fontWeight: 700,
+                letterSpacing: '0.4px',
+              }}
+            >
+              {role.toUpperCase()}
+            </span>
+            <span
+              style={{
+                color: 'var(--text-secondary)',
+                fontSize: '11.5px',
+                fontWeight: 500,
+                maxWidth: '160px',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={user.full_name ?? user.email ?? ''}
+            >
+              {user.full_name ?? user.email ?? ''}
+            </span>
+          </div>
+        ) : null}
 
-        <button
-          id="header-signout-btn"
-          onClick={handleSignOut}
-          className="cp-signout-btn hidden sm:flex"
-          title="Sign out"
-          aria-label="Sign out"
-        >
-          <svg
-            className="cp-svg-icon"
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
+        {user ? (
+          <button
+            id="header-signout-btn"
+            onClick={handleSignOut}
+            className="cp-signout-btn hidden sm:flex"
+            title="Sign out"
+            aria-label="Sign out"
           >
-            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-            <polyline points="16 17 21 12 16 7" />
-            <line x1="21" y1="12" x2="9" y2="12" />
-          </svg>
-        </button>
+            <svg
+              className="cp-svg-icon"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+          </button>
+        ) : null}
       </div>
     </header>
   );

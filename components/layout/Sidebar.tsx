@@ -202,31 +202,33 @@ export function Sidebar({
           </button>
         )}
 
-        {/* User Profile Card */}
-        <div className="cp-user-card">
-          <div className="cp-user-info">
-            <div className="cp-user-avatar" title={user?.full_name ?? user?.email ?? 'User'}>
-              {initials}
-            </div>
-            {!isCollapsed && (
-              <div className="cp-user-info-text">
-                <span className="cp-user-name" title={user?.full_name ?? user?.email ?? 'User'}>
-                  {user?.full_name ?? user?.email ?? 'User'}
-                </span>
-                <span className="cp-user-role">{role ?? 'Staff'}</span>
+        {/* User Profile Card (rendered only when authenticated with resolved membership role) */}
+        {user && role ? (
+          <div className="cp-user-card">
+            <div className="cp-user-info">
+              <div className="cp-user-avatar" title={user.full_name ?? user.email ?? ''}>
+                {initials}
               </div>
-            )}
+              {!isCollapsed && (
+                <div className="cp-user-info-text">
+                  <span className="cp-user-name" title={user.full_name ?? user.email ?? ''}>
+                    {user.full_name ?? user.email ?? ''}
+                  </span>
+                  <span className="cp-user-role">{role}</span>
+                </div>
+              )}
+            </div>
+            <button
+              className="cp-signout-btn"
+              id="btnSidebarSignOut"
+              onClick={handleSignOut}
+              title="Sign out"
+              aria-label="Sign out"
+            >
+              <NavSvgIcon name="logout" size={16} />
+            </button>
           </div>
-          <button
-            className="cp-signout-btn"
-            id="btnSidebarSignOut"
-            onClick={handleSignOut}
-            title="Sign out"
-            aria-label="Sign out"
-          >
-            <NavSvgIcon name="logout" size={16} />
-          </button>
-        </div>
+        ) : null}
       </div>
     </aside>
 

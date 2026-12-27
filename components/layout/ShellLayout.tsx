@@ -20,9 +20,12 @@ export function ShellLayout({ children }: ShellLayoutProps) {
 
   // Standalone public routes that do not render inside the authenticated application shell:
   // - /login (standalone corporate authentication screen)
+  // - /reset-password, /reset-password/* (standalone password recovery screen)
   // - /apply, /apply/* (standalone public candidate intake form)
   const isStandalone =
     pathname === '/login' ||
+    pathname === '/reset-password' ||
+    pathname?.startsWith('/reset-password/') ||
     pathname?.startsWith('/apply') ||
     pathname === '/meet' ||
     pathname?.startsWith('/meet/') ||
