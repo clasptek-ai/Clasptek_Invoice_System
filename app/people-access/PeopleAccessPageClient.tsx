@@ -447,6 +447,7 @@ export function PeopleAccessPageClient({
 
   // Account creation modal state (Users tab / Standalone user creation)
   const [isCreateUserModalOpen, setIsCreateUserModalOpen] = useState(false);
+  const createIdempotencyKeyRef = React.useRef<string | null>(null);
   const [createUserForm, setCreateUserForm] = useState({
     mode: 'new' as 'new' | 'link',
     personnelId: '',
@@ -975,7 +976,11 @@ export function PeopleAccessPageClient({
           compensationType: p.compensationType || 'salaried',
           notes: p.notes || '',
         });
-        setIsCreateUserModalOpen(true);
+        createIdempotencyKeyRef.current =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `prov_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+    setIsCreateUserModalOpen(true);
         return;
       }
     }
@@ -998,6 +1003,10 @@ export function PeopleAccessPageClient({
       compensationType: 'salaried',
       notes: '',
     });
+    createIdempotencyKeyRef.current =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `prov_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
     setIsCreateUserModalOpen(true);
   };
 
@@ -1009,9 +1018,19 @@ export function PeopleAccessPageClient({
     e.preventDefault();
     setIsSubmitting(true);
     try {
+      if (!createIdempotencyKeyRef.current) {
+        createIdempotencyKeyRef.current =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `prov_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+      }
+      const idempotencyKey = createIdempotencyKeyRef.current;
       const res = await fetch('/api/admin/users', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': idempotencyKey,
+        },
         body: JSON.stringify({
           fullName: createUserForm.fullName,
           email: createUserForm.email,
@@ -1043,6 +1062,7 @@ export function PeopleAccessPageClient({
       const pData = await pRes.json();
       if (pData.success) setPersonnelList(pData.data);
 
+      createIdempotencyKeyRef.current = null;
       setIsCreateUserModalOpen(false);
       notify('success', `Created login account for ${createUserForm.fullName} (${createUserForm.email})`);
 
@@ -1189,6 +1209,40 @@ export function PeopleAccessPageClient({
       setSuspendModalUser(null);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to update user status';
+      notify('error', msg);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleActivateInvited = async (u: { id: string; name: string; email: string }) => {
+    const reason = window.prompt(
+      `Enter mandatory administrative reason to activate invited account ${u.name} (${u.email}):`,
+      'Verified email confirmation and onboarding completion'
+    );
+    if (!reason || !reason.trim()) {
+      notify('error', 'An explicit reason is required to activate an invited account.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/users', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'activate-invited',
+          userId: u.id,
+          reason: reason.trim(),
+        }),
+      });
+      const result = await res.json();
+      if (!result.success) throw new Error(result.error || 'Activation failed');
+      setUserList((prev) =>
+        prev.map((item) => (item.id === u.id ? { ...item, status: 'active' } : item))
+      );
+      notify('success', `Activated invited account for ${u.name} (${result.auditLogId || 'audited'}).`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to activate invited account';
       notify('error', msg);
     } finally {
       setIsSubmitting(false);
@@ -1644,14 +1698,25 @@ export function PeopleAccessPageClient({
                                   Reset Pwd
                                 </button>
                                 {u.status === 'invited' && (
-                                  <button
-                                    className="cp-btn sm secondary"
-                                    onClick={() => handleResendInvite(u)}
-                                    title="Resend activation invite link"
-                                    style={{ padding: '3px 8px', fontSize: '11px', borderRadius: '3px', cursor: 'pointer', border: '1px solid var(--border)', background: '#FEF3C7', color: '#92400E' }}
-                                  >
-                                    Resend
-                                  </button>
+                                  <>
+                                    <button
+                                      className="cp-btn sm secondary"
+                                      onClick={() => handleResendInvite(u)}
+                                      title="Resend activation invite link"
+                                      style={{ padding: '3px 8px', fontSize: '11px', borderRadius: '3px', cursor: 'pointer', border: '1px solid var(--border)', background: '#FEF3C7', color: '#92400E' }}
+                                    >
+                                      Resend
+                                    </button>
+                                    <button
+                                      className="cp-btn sm secondary"
+                                      disabled={isSubmitting}
+                                      onClick={() => handleActivateInvited(u)}
+                                      title="Explicitly activate eligible invited account with mandatory audit record"
+                                      style={{ padding: '3px 8px', fontSize: '11px', borderRadius: '3px', cursor: isSubmitting ? 'not-allowed' : 'pointer', border: '1px solid #059669', background: '#DEF7EC', color: '#03543F' }}
+                                    >
+                                      Activate
+                                    </button>
+                                  </>
                                 )}
                                 <button
                                   className="cp-btn sm secondary"

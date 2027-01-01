@@ -1160,80 +1160,30 @@ async function handleProvisionUser(req, res, body) {
     }));
   }
 
-  // Step 5: Atomic database activation ('invited' -> 'active') + mandatory PROVISION_USER audit RPC
-  // FR-06B D-05-PRV / D-05-AUD: If activation or audit fails, PostgreSQL rolls back BOTH atomically,
-  // leaving the membership in non-usable 'invited' state even if compensation/quarantine/marker all fail.
-  try {
-    const auditId = `aud_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-    const activateRes = await httpsRequest(
-      `${supabaseUrl}/rest/v1/rpc/activate_provisioned_user_with_audit`,
-      {
-        method: 'POST',
-        headers: {
-          'apikey': authApiKey,
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=representation'
-        }
-      },
-      {
-        p_tenant_id: authoritativeTenantId,
-        p_target_user_id: createdAuthUser.id,
-        p_personnel_id: personnelId,
-        p_audit_id: auditId,
-        p_reason: `Admin provisioned user ${fullName.trim()} (${allocatedEmployeeId}) with role ${normalizedRole} [op:${operationId}].`
-      }
-    );
-    if (activateRes.status >= 400 || !activateRes.body || activateRes.body.ok !== true) {
-      const { rollbackErrors: rbErrs, quarantinedMembership } = await compensate('audit_log_failure');
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'application/json');
-      return res.end(JSON.stringify({
-        error: rbErrs.length === 0
-          ? 'Authoritative security audit logging and activation failed; newly created provisioning records were rolled back.'
-          : `Authoritative security audit logging and activation failed and compensation encountered errors (${rbErrs.join(', ')}). Account remains non-active (${quarantinedMembership ? 'suspended' : 'invited'}); reconciliation required.`,
-        code: 'AUDIT_LOG_FAILED_AFTER_PROVISION',
-        operationId,
-        hasActiveAccess: false,
-        membershipStatus: rbErrs.length === 0 ? 'deleted' : (quarantinedMembership ? 'suspended' : 'invited'),
-        compensated: rbErrs.length === 0,
-        quarantinedMembership,
-        reconciliationRequired: rbErrs.length > 0
-      }));
-    }
-  } catch (err) {
-    const { rollbackErrors: rbErrs, quarantinedMembership } = await compensate('audit_log_exception');
-    res.statusCode = 500;
-    res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify({
-      error: rbErrs.length === 0
-        ? `Authoritative security audit logging and activation failed (${err.message}); newly created provisioning records were rolled back.`
-        : `Authoritative security audit logging and activation failed (${err.message}) and compensation encountered errors (${rbErrs.join(', ')}). Account remains non-active (${quarantinedMembership ? 'suspended' : 'invited'}); reconciliation required.`,
-      code: 'AUDIT_LOG_FAILED_AFTER_PROVISION',
-      operationId,
-      hasActiveAccess: false,
-      membershipStatus: rbErrs.length === 0 ? 'deleted' : (quarantinedMembership ? 'suspended' : 'invited'),
-      compensated: rbErrs.length === 0,
-      quarantinedMembership,
-      reconciliationRequired: rbErrs.length > 0
-    }));
-  }
-
-  // Mark durable idempotency record COMPLETED (enables safe replay on network drops)
-  await updateOpState('COMPLETED', `|user:${createdAuthUser.id}|pers:${personnelId}`);
+  // Step 5 (FR-11B.4-R Unified Canonical Lifecycle):
+  // Do NOT immediately activate unconfirmed memberships during provisioning.
+  // Accounts provisioned via /api/admin/provision-user now match POST /api/admin/users:
+  // they remain fail-closed in status='invited' until verified invitation acceptance
+  // (/api/auth/accept-invite) or explicit audited Super Admin activation
+  // (PATCH /api/admin/users action:'activate-invited').
+  await updateOpState('COMPLETED', `|user:${createdAuthUser.id}|pers:${personnelId}|status:invited`);
 
   res.statusCode = 201;
   res.setHeader('Content-Type', 'application/json');
   return res.end(JSON.stringify({
     success: true,
     operationId,
-    message: `User ${fullName.trim()} (${allocatedEmployeeId}) provisioned successfully with role ${normalizedRole}.`,
+    status: 'invited',
+    hasActiveAccess: false,
+    invitationRequired: true,
+    message: `User ${fullName.trim()} (${allocatedEmployeeId}) provisioned in invited state with role ${normalizedRole}. Activation requires verified invitation acceptance or explicit Super Admin activation.`,
     personnel: createdPersonnel || { id: personnelId, employee_id: allocatedEmployeeId },
     user: {
       id: createdAuthUser.id,
       email: createdAuthUser.email,
       fullName: fullName.trim(),
       role: normalizedRole,
+      status: 'invited',
       employeeType: normalizedType,
       employeeId: allocatedEmployeeId,
       personnelId: personnelId,

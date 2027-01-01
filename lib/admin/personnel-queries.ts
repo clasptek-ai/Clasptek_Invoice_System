@@ -7,6 +7,11 @@
 import { createServerClient, createSupabaseServiceClient } from '@/lib/supabase/server';
 import { recordFinanceAuditLog } from '@/lib/finance/queries';
 import {
+  buildInvitationAcceptUrl,
+  generateAuditId,
+  generateInvitationAcceptanceToken,
+} from './invitation-token';
+import {
   CANONICAL_DB_ROLES,
   USER_ROLES,
   UserRole,
@@ -1414,8 +1419,30 @@ export async function resendUserInvitation(
     };
   }
 
-  // 5. External authentication provider dispatch (cannot be rolled back via SQL once sent)
-  const dispatch = await dispatchProviderInvitation(targetEmail, redirectCheck.redirectUrl);
+  // 5. Issue fresh hashed acceptance token (superseding prior ACTIVE tokens) & dispatch invite
+  const { rawToken, tokenHash, expiresAtIso } = generateInvitationAcceptanceToken();
+  const { error: tokIssueErr } = await serviceClient.rpc('issue_invitation_acceptance_token', {
+    p_tenant_id: tenantId,
+    p_user_id: targetUserId,
+    p_operation_id: `resend_${reservationId}`,
+    p_token_hash: tokenHash,
+    p_expires_at: expiresAtIso,
+    p_created_by: actor.id,
+  });
+
+  if (tokIssueErr) {
+    return {
+      success: false,
+      status: 503,
+      code: 'INVITATION_TOKEN_ISSUANCE_FAILED',
+      error: `Unable to issue durable invitation proof: ${tokIssueErr.message}`,
+      invitationDispatched: false,
+      reservationId,
+    };
+  }
+
+  const acceptUrl = buildInvitationAcceptUrl(redirectCheck.origin, tenantId, rawToken);
+  const dispatch = await dispatchProviderInvitation(targetEmail, acceptUrl);
 
   // 6. Atomic finalization of reservation outcome + authoritative finance_audit_log entry
   const auditReason =
@@ -1670,10 +1697,13 @@ export async function createOrLinkUserAccount(
     }
   }
 
-  // 2. Link or create associated personnel record
+  // 2. Role-aware personnel linkage (FR-11B.4):
+  //    STUDENT memberships do NOT require employee personnel records.
+  //    All 6 non-student roles require a valid linked personnel record.
+  const isStudentRole = dbRole === 'STUDENT';
   let linkedPersonnel: { id: string; employee_id: string } | null = null;
 
-  if (payload.personnelId) {
+  if (!isStudentRole && payload.personnelId) {
     const { data: existingPers } = await supabase
       .from('personnel')
       .select('id, employee_id, user_id')
@@ -1711,7 +1741,7 @@ export async function createOrLinkUserAccount(
     }
   }
 
-  if (!linkedPersonnel) {
+  if (!isStudentRole && !linkedPersonnel) {
     const { data: matchingPers } = await supabase
       .from('personnel')
       .select('id, employee_id, user_id')
@@ -1779,7 +1809,7 @@ export async function createOrLinkUserAccount(
     }
   }
 
-  if (!linkedPersonnel) {
+  if (!isStudentRole && !linkedPersonnel) {
     return { success: false, error: 'Failed to resolve or provision associated personnel record.' };
   }
 
@@ -1812,8 +1842,8 @@ export async function createOrLinkUserAccount(
     return { success: false, error: `Failed to create membership: ${memErr.message}` };
   }
 
-  // 4. Genuine provider-backed invitation (FR-03 A1 / FR-04B.3). Only newly created, never-confirmed
-  // identities receive an invitation; linked existing identities keep their credentials.
+  // 4. Genuine provider-backed invitation with durable hashed acceptance proof (FR-11B.4).
+  //    Only newly created, never-confirmed identities receive an invitation.
   let invitationDispatched = false;
   let invitationError: string | undefined;
   if (createdAuthUserId) {
@@ -1822,10 +1852,27 @@ export async function createOrLinkUserAccount(
       invitationDispatched = false;
       invitationError = `${redirectCheck.error} Use Resend Invite once application URL configuration is verified.`;
     } else {
-      const dispatch = await dispatchProviderInvitation(normalizedEmail, redirectCheck.redirectUrl);
-      invitationDispatched = dispatch.accepted;
-      if (!dispatch.accepted) {
-        invitationError = `Invitation email was not accepted by the authentication provider: ${dispatch.error}. Use Resend Invite once the issue is resolved.`;
+      const { rawToken, tokenHash, expiresAtIso } = generateInvitationAcceptanceToken();
+      const opId = `prov_${Date.now()}_${userId.slice(0, 8)}`;
+      const { error: tokErr } = await serviceClient.rpc('issue_invitation_acceptance_token', {
+        p_tenant_id: tenantId,
+        p_user_id: userId,
+        p_operation_id: opId,
+        p_token_hash: tokenHash,
+        p_expires_at: expiresAtIso,
+        p_created_by: actor.id,
+      });
+
+      if (tokErr) {
+        invitationDispatched = false;
+        invitationError = `Unable to issue durable invitation proof (${tokErr.message}). Use Resend Invite to retry.`;
+      } else {
+        const acceptUrl = buildInvitationAcceptUrl(redirectCheck.origin, tenantId, rawToken);
+        const dispatch = await dispatchProviderInvitation(normalizedEmail, acceptUrl);
+        invitationDispatched = dispatch.accepted;
+        if (!dispatch.accepted) {
+          invitationError = `Invitation email was not accepted by the authentication provider: ${dispatch.error}. Use Resend Invite once the issue is resolved.`;
+        }
       }
     }
   } else {
@@ -1841,13 +1888,15 @@ export async function createOrLinkUserAccount(
     entityName: trimmedName,
     actorId: actor.id,
     actorRole: actor.role,
-    reason: `Created portal login account for ${trimmedName} (${normalizedEmail}) with role ${role} linked to personnel ${linkedPersonnel.employee_id}`,
+    reason: linkedPersonnel
+      ? `Created portal login account for ${trimmedName} (${normalizedEmail}) with role ${role} linked to personnel ${linkedPersonnel.employee_id}`
+      : `Created student portal login account for ${trimmedName} (${normalizedEmail}) with role ${role}`,
     source: 'people_and_access',
     newState: {
       email: normalizedEmail,
       role,
-      employeeId: linkedPersonnel.employee_id,
-      personnelId: linkedPersonnel.id,
+      employeeId: linkedPersonnel?.employee_id ?? null,
+      personnelId: linkedPersonnel?.id ?? null,
       status: 'invited',
       invitationDispatch: invitationDispatched ? 'accepted_by_provider' : 'not_dispatched',
     },
@@ -1857,8 +1906,8 @@ export async function createOrLinkUserAccount(
     success: true,
     data: {
       userId,
-      personnelId: linkedPersonnel.id,
-      employeeId: linkedPersonnel.employee_id,
+      personnelId: linkedPersonnel?.id ?? '',
+      employeeId: linkedPersonnel?.employee_id ?? '',
       fullName: trimmedName,
       email: normalizedEmail,
       role,
@@ -2065,6 +2114,139 @@ export async function reactivateUserAccess(
   });
 
   return { success: true, message: 'User account and access permissions reactivated.' };
+}
+
+/**
+ * Exceptional Super Admin recovery activation strictly for eligible 'invited' memberships (FR-11B.4).
+ * Invokes public.activate_provisioned_user_with_audit(...) which enforces active Super Admin role,
+ * target email confirmation, unbanned/undeleted state, mandatory reason, role-aware personnel
+ * linkage (STUDENT exempt), revocation of active invite tokens, and atomic PROVISION_USER audit.
+ */
+export async function activateInvitedUserAccount(
+  tenantId: string,
+  actor: { id: string; role: string },
+  userId: string,
+  reason?: string
+): Promise<{ success: boolean; status?: number; code?: string; error?: string; message?: string; auditLogId?: string }> {
+  if (!tenantId || !userId) {
+    return {
+      success: false,
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      error: 'Organization context and target user are required.',
+    };
+  }
+
+  const trimmedReason = (reason || '').trim();
+  if (!trimmedReason) {
+    return {
+      success: false,
+      status: 400,
+      code: 'REASON_REQUIRED',
+      error: 'An explicit administrative reason is required to activate an invited account.',
+    };
+  }
+
+  const supabase = await activeDeps.createServerClient();
+
+  const { data: membership, error: memErr } = await supabase
+    .from('tenant_memberships')
+    .select('id, role, status')
+    .eq('tenant_id', tenantId)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (memErr) {
+    return {
+      success: false,
+      status: 503,
+      code: 'MEMBERSHIP_LOOKUP_FAILED',
+      error: 'Unable to verify target membership at this time.',
+    };
+  }
+
+  if (!membership) {
+    return {
+      success: false,
+      status: 404,
+      code: 'MEMBERSHIP_NOT_FOUND',
+      error: 'Invited membership not found in this organization.',
+    };
+  }
+
+  if (membership.status !== 'invited') {
+    return {
+      success: false,
+      status: 409,
+      code: 'INVALID_PROVISION_STATE',
+      error: `Only invited memberships can be activated through this action (current: ${membership.status}).`,
+    };
+  }
+
+  let personnelId: string | null = null;
+  if (String(membership.role).toUpperCase() !== 'STUDENT') {
+    const { data: pers, error: persErr } = await supabase
+      .from('personnel')
+      .select('id')
+      .eq('tenant_id', tenantId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (persErr) {
+      return {
+        success: false,
+        status: 503,
+        code: 'PERSONNEL_LOOKUP_FAILED',
+        error: 'Unable to verify linked personnel record at this time.',
+      };
+    }
+    if (!pers?.id) {
+      return {
+        success: false,
+        status: 409,
+        code: 'PERSONNEL_LINK_MISSING',
+        error: `A linked personnel record is required before activating role ${membership.role}.`,
+      };
+    }
+    personnelId = pers.id;
+  }
+
+  const auditId = generateAuditId('aud_admact');
+  const { data, error } = await supabase.rpc('activate_provisioned_user_with_audit', {
+    p_tenant_id: tenantId,
+    p_target_user_id: userId,
+    p_personnel_id: personnelId,
+    p_audit_id: auditId,
+    p_reason: trimmedReason,
+  });
+
+  if (error) {
+    const code = error.code || 'ACTIVATION_FAILED';
+    const status =
+      code === '42501' || code === 'P0014' ? 403 : code === 'P0009' ? 409 : code === 'P0002' ? 404 : 400;
+    return {
+      success: false,
+      status,
+      code,
+      error: error.message || 'Unable to activate invited account.',
+    };
+  }
+
+  if (!data || data.ok !== true) {
+    return {
+      success: false,
+      status: 500,
+      code: 'ACTIVATION_FAILED',
+      error: 'Administrative activation RPC did not confirm success.',
+    };
+  }
+
+  return {
+    success: true,
+    status: 200,
+    message: 'Invited account activated with mandatory audit record.',
+    auditLogId: data.audit_log_id,
+  };
 }
 
 /**

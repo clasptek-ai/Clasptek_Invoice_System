@@ -26,6 +26,8 @@ export function ShellLayout({ children }: ShellLayoutProps) {
     pathname === '/login' ||
     pathname === '/reset-password' ||
     pathname?.startsWith('/reset-password/') ||
+    pathname === '/accept-invite' ||
+    pathname?.startsWith('/accept-invite/') ||
     pathname?.startsWith('/apply') ||
     pathname === '/meet' ||
     pathname?.startsWith('/meet/') ||

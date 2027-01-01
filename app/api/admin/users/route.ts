@@ -11,6 +11,7 @@ import {
   getUserSecurityActivity,
   initiateAdminPasswordReset,
   createOrLinkUserAccount,
+  activateInvitedUserAccount,
   revokeUserSessions,
   revokeUserAccess,
   reactivateUserAccess,
@@ -18,7 +19,9 @@ import {
   recordFinanceAuditLogFailClosed,
   resendUserInvitation,
 } from '../../../../lib/admin/personnel-queries';
-import { createServerClient } from '@/lib/supabase/server';
+import { createServerClient, createSupabaseServiceClient } from '@/lib/supabase/server';
+import { computeProvisioningFingerprint } from '@/lib/admin/invitation-token';
+import crypto from 'crypto';
 import { CANONICAL_TO_DB_ROLE, USER_ROLES, UserRole } from '@/types/auth';
 
 export const dynamic = 'force-dynamic';
@@ -50,6 +53,102 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = await request.json();
+    const rawIdempKey = (
+      request.headers.get('x-idempotency-key') ||
+      request.headers.get('X-Idempotency-Key') ||
+      (typeof body?.idempotencyKey === 'string' ? body.idempotencyKey : '')
+    ).trim();
+
+    if (!rawIdempKey || rawIdempKey.length < 8) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'IDEMPOTENCY_KEY_REQUIRED',
+          error: 'A stable X-Idempotency-Key header (minimum 8 characters) is required for user provisioning.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const fingerprint = computeProvisioningFingerprint({
+      tenantId: auth.session.tenantId,
+      normalizedEmail: typeof body?.email === 'string' ? body.email : '',
+      role: typeof body?.role === 'string' ? body.role : '',
+      personnelId: typeof body?.personnelId === 'string' ? body.personnelId : null,
+    });
+    const keyHash = crypto
+      .createHash('sha256')
+      .update(`${auth.session.tenantId}:${rawIdempKey}`, 'utf8')
+      .digest('hex');
+    const storageKey = `provision_user_${keyHash}`;
+    const serviceClient = createSupabaseServiceClient();
+
+    // Durable idempotency check & reservation (FR-11B.4-R)
+    const { data: existingOp, error: existingOpErr } = await serviceClient
+      .from('idempotency_keys')
+      .select('id, resource_id')
+      .eq('tenant_id', auth.session.tenantId)
+      .eq('idempotency_key', storageKey)
+      .maybeSingle();
+
+    if (existingOpErr) {
+      return NextResponse.json(
+        { success: false, code: 'IDEMPOTENCY_CHECK_FAILED', error: 'Unable to verify provisioning operation idempotency.' },
+        { status: 503 }
+      );
+    }
+
+    if (existingOp?.resource_id) {
+      const marker = String(existingOp.resource_id);
+      if (!marker.includes(`fp:${fingerprint}`)) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: 'IDEMPOTENCY_KEY_PAYLOAD_MISMATCH',
+            error: 'This X-Idempotency-Key was already used for a different provisioning payload.',
+          },
+          { status: 409 }
+        );
+      }
+      if (marker.includes('state:COMPLETED')) {
+        return NextResponse.json(
+          {
+            success: true,
+            idempotentReplay: true,
+            message: 'Provisioning operation already completed (idempotent replay).',
+          },
+          { status: 200 }
+        );
+      }
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'IDEMPOTENCY_OPERATION_IN_PROGRESS',
+          error: 'A provisioning operation with this X-Idempotency-Key is already in progress or requires reconciliation.',
+        },
+        { status: 409 }
+      );
+    }
+
+    const opId = `provop_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const { error: reserveErr } = await serviceClient.from('idempotency_keys').insert({
+      tenant_id: auth.session.tenantId,
+      idempotency_key: storageKey,
+      resource_type: 'provision_user_operation',
+      resource_id: `state:IN_PROGRESS|op:${opId}|fp:${fingerprint}`,
+    });
+
+    if (reserveErr) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'IDEMPOTENCY_RESERVATION_CONFLICT',
+          error: 'Concurrent provisioning request with the same X-Idempotency-Key detected.',
+        },
+        { status: 409 }
+      );
+    }
+
     const result = await createOrLinkUserAccount(
       auth.session.tenantId,
       { id: auth.session.user.id, role: auth.session.role },
@@ -57,14 +156,28 @@ export async function POST(request: NextRequest) {
     );
 
     if (!result.success) {
-      return NextResponse.json({ success: false, error: result.error }, { status: 400 });
+      await serviceClient
+        .from('idempotency_keys')
+        .update({ resource_id: `state:FAILED|op:${opId}|fp:${fingerprint}` })
+        .eq('tenant_id', auth.session.tenantId)
+        .eq('idempotency_key', storageKey);
+      return NextResponse.json({ success: false, error: result.error, operationId: opId }, { status: 400 });
     }
+
+    await serviceClient
+      .from('idempotency_keys')
+      .update({
+        resource_id: `state:COMPLETED|op:${opId}|fp:${fingerprint}|user:${result.data?.userId || ''}`,
+      })
+      .eq('tenant_id', auth.session.tenantId)
+      .eq('idempotency_key', storageKey);
 
     return NextResponse.json({
       success: true,
+      operationId: opId,
       message: result.data?.invitationDispatched
-        ? 'User account created; invitation accepted for delivery by the authentication provider.'
-        : 'User account created, but no invitation email was dispatched. See invitationError.',
+        ? 'User account created in invited state; invitation accepted for delivery by the authentication provider.'
+        : 'User account created in invited state, but no invitation email was dispatched. See invitationError.',
       data: result.data,
     });
   } catch (err: unknown) {
@@ -332,6 +445,28 @@ export async function PATCH(request: NextRequest) {
         });
 
         return NextResponse.json({ success: true, message: 'User account suspended' });
+      }
+
+      case 'activate-invited': {
+        const actRes = await activateInvitedUserAccount(
+          auth.session.tenantId,
+          { id: auth.session.user.id, role: auth.session.role },
+          userId,
+          reason
+        );
+
+        if (!actRes.success) {
+          return NextResponse.json(
+            { success: false, code: actRes.code, error: actRes.error },
+            { status: actRes.status || 400 }
+          );
+        }
+
+        return NextResponse.json({
+          success: true,
+          message: actRes.message,
+          auditLogId: actRes.auditLogId,
+        });
       }
 
       case 'reactivate':
