@@ -33,7 +33,7 @@ export async function getTrainingCohorts(): Promise<{
     const supabase = await createServerClient();
     let query = supabase
       .from('cohorts')
-      .select('id, name, status, programme_id, lead_facilitator_id, metadata, start_date, cohort_code, created_at')
+      .select('id, name, status, programme_id, lead_facilitator_id, start_date, cohort_code, created_at')
       .order('start_date', { ascending: false })
       .order('cohort_code', { ascending: false })
       .order('id', { ascending: false });
@@ -62,23 +62,22 @@ export async function getTrainingCohorts(): Promise<{
       return { data: [], error: null };
     }
 
-    // Fetch programmes and personnel in parallel
+    // Fetch programmes and personnel in parallel (canonical Production columns only)
     const [progRes, persRes] = await Promise.all([
       supabase.from('programmes').select('id, name'),
-      supabase.from('personnel').select('id, name, first_name, last_name'),
+      supabase.from('personnel').select('id, full_name'),
     ]);
 
     const progMap = new Map((progRes.data || []).map((p) => [p.id, p.name]));
     const persMap = new Map(
       (persRes.data || []).map((p) => [
         p.id,
-        p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
+        p.full_name || 'Facilitator',
       ])
     );
 
     const formatted = cohorts.map((c) => {
-      const meta = (c.metadata as Record<string, unknown>) || {};
-      const cohortCode = (meta.cohort_code as string) || (meta.cohortCode as string) || c.id;
+      const cohortCode = (c.cohort_code as string) || c.id;
       return {
         id: c.id,
         cohortCode,
@@ -170,13 +169,13 @@ export async function getTrainingSessions(cohortId?: string): Promise<{
     if (facIds.length > 0) {
       const { data: personnel } = await supabase
         .from('personnel')
-        .select('id, name, first_name, last_name')
+        .select('id, full_name')
         .in('id', facIds);
       if (personnel) {
         facMap = new Map(
           personnel.map((p) => [
             p.id,
-            p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
+            p.full_name || 'Facilitator',
           ])
         );
       }
@@ -901,10 +900,10 @@ export async function getFacilitatorReports(filters?: {
       return { data: [], error: null };
     }
 
-    // Fetch cohort, programme, and facilitator details for reports
+    // Fetch cohort, programme, and facilitator details for reports (canonical Production columns only)
     const [cohortsRes, personnelRes, progRes] = await Promise.all([
-      supabase.from('cohorts').select('id, name, programme_id, metadata'),
-      supabase.from('personnel').select('id, name, first_name, last_name'),
+      supabase.from('cohorts').select('id, name, cohort_code, programme_id'),
+      supabase.from('personnel').select('id, full_name'),
       supabase.from('programmes').select('id, name'),
     ]);
 
@@ -912,13 +911,12 @@ export async function getFacilitatorReports(filters?: {
     const persMap = new Map(
       (personnelRes.data || []).map((p) => [
         p.id,
-        p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
+        p.full_name || 'Facilitator',
       ])
     );
     const cohortMap = new Map(
       (cohortsRes.data || []).map((c) => {
-        const meta = (c.metadata as Record<string, unknown>) || {};
-        const code = (meta.cohort_code as string) || (meta.cohortCode as string) || c.id;
+        const code = (c.cohort_code as string) || c.id;
         const pName = c.programme_id ? progMap.get(c.programme_id) || '' : '';
         return [c.id, { name: c.name, code, programmeName: pName }];
       })
