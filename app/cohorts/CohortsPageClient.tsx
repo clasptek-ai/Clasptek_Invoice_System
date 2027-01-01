@@ -56,6 +56,98 @@ export function CohortsPageClient({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isAddCohortOpen, setIsAddCohortOpen] = useState<boolean>(false);
+  const [detailsCohort, setDetailsCohort] = useState<Cohort | null>(null);
+  const [editingCohort, setEditingCohort] = useState<Cohort | null>(null);
+  const [cohortEditForm, setCohortEditForm] = useState({
+    name: '',
+    programme_id: '',
+    lead_facilitator_id: '',
+    start_date: '',
+    end_date: '',
+    delivery_mode: 'IN_PERSON',
+    capacity: '25',
+    status: 'UPCOMING',
+  });
+  const [cohortEditError, setCohortEditError] = useState<string | null>(null);
+  const [isSavingCohort, setIsSavingCohort] = useState(false);
+
+  const openEditCohort = useCallback((c: Cohort) => {
+    setCohortEditError(null);
+    setEditingCohort(c);
+    setCohortEditForm({
+      name: c.name || '',
+      programme_id: c.programme_id || '',
+      lead_facilitator_id: c.lead_facilitator_id || '',
+      start_date: c.start_date ? String(c.start_date).slice(0, 10) : '',
+      end_date: c.end_date ? String(c.end_date).slice(0, 10) : '',
+      delivery_mode: String(c.delivery_mode || 'IN_PERSON').toUpperCase(),
+      capacity: String(c.capacity ?? 25),
+      status: String(c.status || 'UPCOMING').toUpperCase(),
+    });
+  }, []);
+
+  const handleSaveCohortEdit = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!editingCohort || isSavingCohort) return;
+      const capNum = Number(cohortEditForm.capacity);
+      if (!cohortEditForm.name.trim()) {
+        setCohortEditError('Cohort name is required.');
+        return;
+      }
+      if (!cohortEditForm.start_date || !cohortEditForm.end_date) {
+        setCohortEditError('Start date and end date are required.');
+        return;
+      }
+      if (cohortEditForm.end_date < cohortEditForm.start_date) {
+        setCohortEditError('End date cannot be earlier than start date.');
+        return;
+      }
+      if (!Number.isInteger(capNum) || capNum < 1) {
+        setCohortEditError('Capacity must be a positive whole number.');
+        return;
+      }
+      setCohortEditError(null);
+      setIsSavingCohort(true);
+      try {
+        const res = await fetch(`/api/admissions/cohorts/${encodeURIComponent(editingCohort.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: cohortEditForm.name.trim(),
+            programme_id: cohortEditForm.programme_id,
+            lead_facilitator_id: cohortEditForm.lead_facilitator_id || null,
+            start_date: cohortEditForm.start_date,
+            end_date: cohortEditForm.end_date,
+            delivery_mode: cohortEditForm.delivery_mode,
+            capacity: capNum,
+            status: cohortEditForm.status,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Failed to update cohort.');
+
+        setCohorts((prev) =>
+          prev.map((row) =>
+            row.id === editingCohort.id
+              ? {
+                  ...row,
+                  ...(data.cohort || {}),
+                }
+              : row
+          )
+        );
+        notify('success', `Updated cohort ${editingCohort.cohort_code}.`);
+        setEditingCohort(null);
+        startTransition(() => router.refresh());
+      } catch (err) {
+        setCohortEditError(err instanceof Error ? err.message : 'Unable to save cohort changes.');
+      } finally {
+        setIsSavingCohort(false);
+      }
+    },
+    [editingCohort, cohortEditForm, isSavingCohort, router]
+  );
   const [rosterModal, setRosterModal] = useState<{
     isOpen: boolean;
     cohortId: string | null;
@@ -426,6 +518,8 @@ export function CohortsPageClient({
         <CohortTable
           cohorts={sortedCohorts}
           selectedIds={selectedIds}
+          onSelectCohort={(c) => setDetailsCohort(c)}
+          onEditCohort={isFacilitator ? undefined : (c) => openEditCohort(c)}
           onToggleSelect={isFacilitator ? undefined : handleToggleSelect}
           onToggleSelectAll={isFacilitator ? undefined : handleToggleSelectAll}
           isAllSelected={isAllSelected}
@@ -468,6 +562,183 @@ export function CohortsPageClient({
         onClose={() => setLifecycleModal((prev) => ({ ...prev, isOpen: false }))}
         onConfirm={handleConfirmLifecycleAction}
       />
+
+      {/* Row-Level Cohort Details Modal (Read-Only) */}
+      {detailsCohort && (
+        <div
+          className="cp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Cohort Details"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '16px' }}
+          onClick={() => setDetailsCohort(null)}
+        >
+          <div
+            className="cp-card"
+            style={{ width: '100%', maxWidth: '520px', padding: '20px', background: 'var(--surface, #fff)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '12px' }}>
+              Cohort Details — {detailsCohort.cohort_code}
+            </h2>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '13px' }}>
+              <div><strong>Name:</strong><div>{detailsCohort.name || '—'}</div></div>
+              <div><strong>Programme:</strong><div>{detailsCohort.programme_name || 'Not specified'}</div></div>
+              <div>
+                <strong>Lead Facilitator:</strong>
+                <div>
+                  {detailsCohort.lead_facilitator_name
+                    ? detailsCohort.lead_facilitator_name
+                    : detailsCohort.lead_facilitator_id
+                    ? 'Facilitator lookup unavailable'
+                    : 'Unassigned'}
+                </div>
+              </div>
+              <div><strong>Delivery Mode:</strong><div>{detailsCohort.delivery_mode || '—'}</div></div>
+              <div><strong>Start Date:</strong><div>{detailsCohort.start_date || '—'}</div></div>
+              <div><strong>End Date:</strong><div>{detailsCohort.end_date || '—'}</div></div>
+              <div><strong>Capacity:</strong><div>{detailsCohort.enrolled_count || 0} / {detailsCohort.capacity || 0}</div></div>
+              <div><strong>Status:</strong><div>{detailsCohort.status || '—'}</div></div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
+              <button type="button" className="cp-btn sm secondary" onClick={() => setDetailsCohort(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Row-Level Cohort Edit Modal */}
+      {editingCohort && (
+        <div
+          className="cp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Cohort"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '16px' }}
+          onClick={() => !isSavingCohort && setEditingCohort(null)}
+        >
+          <form
+            className="cp-card"
+            style={{ width: '100%', maxWidth: '520px', padding: '20px', background: 'var(--surface, #fff)' }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSaveCohortEdit}
+          >
+            <h2 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '12px' }}>
+              Edit Cohort — {editingCohort.cohort_code}
+            </h2>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '13px' }}>
+              <label style={{ gridColumn: '1 / -1' }}>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Cohort Name</span>
+                <input
+                  type="text"
+                  value={cohortEditForm.name}
+                  onChange={(e) => setCohortEditForm((f) => ({ ...f, name: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                />
+              </label>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Programme</span>
+                <select
+                  value={cohortEditForm.programme_id}
+                  onChange={(e) => setCohortEditForm((f) => ({ ...f, programme_id: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                >
+                  {programmes.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Lead Facilitator</span>
+                <select
+                  value={cohortEditForm.lead_facilitator_id}
+                  onChange={(e) => setCohortEditForm((f) => ({ ...f, lead_facilitator_id: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                >
+                  <option value="">Unassigned</option>
+                  {facilitators.map((f) => (
+                    <option key={f.id} value={f.id}>{f.fullName || f.name || f.id}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Start Date</span>
+                <input
+                  type="date"
+                  value={cohortEditForm.start_date}
+                  onChange={(e) => setCohortEditForm((f) => ({ ...f, start_date: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                />
+              </label>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>End Date</span>
+                <input
+                  type="date"
+                  value={cohortEditForm.end_date}
+                  onChange={(e) => setCohortEditForm((f) => ({ ...f, end_date: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                />
+              </label>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Delivery Mode</span>
+                <select
+                  value={cohortEditForm.delivery_mode}
+                  onChange={(e) => setCohortEditForm((f) => ({ ...f, delivery_mode: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                >
+                  <option value="IN_PERSON">IN_PERSON</option>
+                  <option value="ONLINE">ONLINE</option>
+                  <option value="HYBRID">HYBRID</option>
+                </select>
+              </label>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Capacity</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={cohortEditForm.capacity}
+                  onChange={(e) => setCohortEditForm((f) => ({ ...f, capacity: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                />
+              </label>
+              <label style={{ gridColumn: '1 / -1' }}>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Status</span>
+                <select
+                  value={cohortEditForm.status}
+                  onChange={(e) => setCohortEditForm((f) => ({ ...f, status: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                >
+                  <option value="PLANNING">PLANNING</option>
+                  <option value="UPCOMING">UPCOMING</option>
+                  <option value="IN_PROGRESS">IN_PROGRESS</option>
+                  <option value="COMPLETED">COMPLETED</option>
+                  <option value="CANCELLED">CANCELLED</option>
+                </select>
+              </label>
+              {cohortEditError && (
+                <div style={{ gridColumn: '1 / -1', color: '#B91C1C', background: '#FEF2F2', padding: '8px', borderRadius: '6px', fontSize: '12px' }}>
+                  {cohortEditError}
+                </div>
+              )}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
+              <button
+                type="button"
+                className="cp-btn sm secondary"
+                disabled={isSavingCohort}
+                onClick={() => setEditingCohort(null)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="cp-btn sm primary" disabled={isSavingCohort}>
+                {isSavingCohort ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Internal Cohort Creation Modal */}
       <AddCohortModal

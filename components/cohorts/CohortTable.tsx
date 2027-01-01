@@ -18,6 +18,7 @@ import { SortableHeader } from '@/components/tables/SortableHeader';
 interface CohortTableProps {
   cohorts: Cohort[];
   onSelectCohort?: (cohort: Cohort) => void;
+  onEditCohort?: (cohort: Cohort) => void;
   onCloseCohort?: (cohort: Cohort) => void;
   selectedIds?: Set<string>;
   onToggleSelect?: (id: string) => void;
@@ -43,6 +44,7 @@ function fmtDate(iso?: string | null): string {
 export function CohortTable({
   cohorts,
   onSelectCohort,
+  onEditCohort,
   onCloseCohort,
   selectedIds = new Set(),
   onToggleSelect,
@@ -233,7 +235,11 @@ export function CohortTable({
                     </span>
                   </td>
                   <td className="cp-col-secondary" style={{ fontSize: '12.5px' }}>
-                    {c.lead_facilitator_name || (
+                    {c.lead_facilitator_name ? (
+                      c.lead_facilitator_name
+                    ) : c.lead_facilitator_id ? (
+                      <span style={{ color: '#B45309' }}>Facilitator unavailable</span>
+                    ) : (
                       <span style={{ color: 'var(--text-secondary)' }}>Unassigned</span>
                     )}
                   </td>
@@ -294,6 +300,17 @@ export function CohortTable({
                           >
                             Details
                           </button>
+                          {canEdit && onEditCohort && (
+                            <button
+                              type="button"
+                              className="cp-btn sm secondary"
+                              onClick={() => onEditCohort(c)}
+                              style={{ padding: '3px 8px', fontSize: '11px' }}
+                              title="Edit Cohort"
+                            >
+                              Edit
+                            </button>
+                          )}
                           {canEdit && onCloseCohort && c.status !== 'COMPLETED' && c.status !== 'CANCELLED' && (
                             <button
                               type="button"

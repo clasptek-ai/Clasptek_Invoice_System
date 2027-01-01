@@ -59,6 +59,79 @@ export function EnrolmentsPageClient({
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [detailsEnrolment, setDetailsEnrolment] = useState<Enrolment | null>(null);
+  const [editingEnrolment, setEditingEnrolment] = useState<Enrolment | null>(null);
+  const [editForm, setEditForm] = useState<{ status: string; agreed_tuition_fee: string; cohort_id: string }>({
+    status: 'ACTIVE',
+    agreed_tuition_fee: '0',
+    cohort_id: '',
+  });
+  const [editError, setEditError] = useState<string | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  const openEditEnrolment = useCallback((en: Enrolment) => {
+    setEditError(null);
+    setEditingEnrolment(en);
+    setEditForm({
+      status: String(en.status || 'ACTIVE').toUpperCase(),
+      agreed_tuition_fee: String(en.agreed_tuition_fee ?? 0),
+      cohort_id: en.cohort_id || '',
+    });
+  }, []);
+
+  const handleSaveEnrolmentEdit = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!editingEnrolment || isSavingEdit) return;
+      const feeNum = Number(editForm.agreed_tuition_fee);
+      if (!Number.isFinite(feeNum) || feeNum < 0) {
+        setEditError('Agreed tuition fee must be a non-negative number.');
+        return;
+      }
+      if (!editForm.cohort_id) {
+        setEditError('Please select a valid cohort.');
+        return;
+      }
+      setEditError(null);
+      setIsSavingEdit(true);
+      try {
+        const res = await fetch(`/api/enrolments/${encodeURIComponent(editingEnrolment.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: editForm.status,
+            agreed_tuition_fee: feeNum,
+            cohort_id: editForm.cohort_id,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Failed to update enrolment.');
+
+        const updatedCohort = cohorts.find((c) => c.id === editForm.cohort_id);
+        setEnrolments((prev) =>
+          prev.map((row) =>
+            row.id === editingEnrolment.id
+              ? {
+                  ...row,
+                  status: (data.enrolment?.status || editForm.status) as Enrolment['status'],
+                  agreed_tuition_fee: data.enrolment?.agreed_tuition_fee ?? feeNum,
+                  cohort_id: data.enrolment?.cohort_id || editForm.cohort_id,
+                  cohort_name: updatedCohort?.name || row.cohort_name,
+                }
+              : row
+          )
+        );
+        notify('success', `Updated enrolment ${editingEnrolment.enrolment_number || editingEnrolment.id}.`);
+        setEditingEnrolment(null);
+        startTransition(() => router.refresh());
+      } catch (err) {
+        setEditError(err instanceof Error ? err.message : 'Unable to save enrolment changes.');
+      } finally {
+        setIsSavingEdit(false);
+      }
+    },
+    [editingEnrolment, editForm, isSavingEdit, cohorts, router]
+  );
 
   const handleSort = useCallback(
     (field: string) => {
@@ -418,13 +491,11 @@ export function EnrolmentsPageClient({
         <EnrolmentTable
           enrolments={enrolments}
           selectedIds={selectedIds}
+          onSelectEnrolment={(en) => setDetailsEnrolment(en)}
           onToggleSelect={handleToggleSelect}
           onToggleSelectAll={handleToggleSelectAll}
           isAllSelected={isAllSelected}
-          onEditStatus={(en) => {
-            const nextStatus = en.status === 'ACTIVE' ? 'COMPLETED' : 'ACTIVE';
-            handleBulkStatusChange(nextStatus);
-          }}
+          onEditStatus={(en) => openEditEnrolment(en)}
           onWithdrawEnrolment={(en) => handleOpenWithdraw([en.id], `${en.enrolment_number} (${en.student_name})`)}
           sortField={currentSortBy}
           sortOrder={currentSortOrder}
@@ -455,6 +526,126 @@ export function EnrolmentsPageClient({
         onClose={() => setLifecycleModal((prev) => ({ ...prev, isOpen: false }))}
         onConfirm={handleConfirmLifecycleAction}
       />
+
+      {/* Row-Level Enrolment Details Modal (Read-Only) */}
+      {detailsEnrolment && (
+        <div
+          className="cp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Enrolment Details"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '16px' }}
+          onClick={() => setDetailsEnrolment(null)}
+        >
+          <div
+            className="cp-card"
+            style={{ width: '100%', maxWidth: '520px', padding: '20px', background: 'var(--surface, #fff)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '12px' }}>
+              Enrolment Details — {detailsEnrolment.enrolment_number || detailsEnrolment.id}
+            </h2>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '13px' }}>
+              <div><strong>Student:</strong><div>{detailsEnrolment.student_name || '—'}</div></div>
+              <div><strong>Email:</strong><div>{detailsEnrolment.student_email || '—'}</div></div>
+              <div><strong>Programme:</strong><div>{detailsEnrolment.programme_name || 'Not specified'}</div></div>
+              <div><strong>Cohort:</strong><div>{detailsEnrolment.cohort_name || '—'}</div></div>
+              <div><strong>Status:</strong><div>{detailsEnrolment.status}</div></div>
+              <div><strong>Agreed Tuition:</strong><div>₦{Number(detailsEnrolment.agreed_tuition_fee || 0).toLocaleString()}</div></div>
+              <div><strong>Attendance:</strong><div>{Number(detailsEnrolment.completion_attendance_pct || 0)}%</div></div>
+              <div><strong>Completion:</strong><div>{detailsEnrolment.completion_status || 'NOT_ELIGIBLE'}</div></div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
+              <button type="button" className="cp-btn sm secondary" onClick={() => setDetailsEnrolment(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Row-Level Enrolment Edit Modal (Isolated from selectedIds) */}
+      {editingEnrolment && (
+        <div
+          className="cp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edit Enrolment"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '16px' }}
+          onClick={() => !isSavingEdit && setEditingEnrolment(null)}
+        >
+          <form
+            className="cp-card"
+            style={{ width: '100%', maxWidth: '480px', padding: '20px', background: 'var(--surface, #fff)' }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSaveEnrolmentEdit}
+          >
+            <h2 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '12px' }}>
+              Edit Enrolment — {editingEnrolment.enrolment_number || editingEnrolment.id}
+            </h2>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '13px' }}>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Status</span>
+                <select
+                  value={editForm.status}
+                  onChange={(e) => setEditForm((f) => ({ ...f, status: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                >
+                  <option value="PENDING">PENDING</option>
+                  <option value="ACTIVE">ACTIVE</option>
+                  <option value="COMPLETED">COMPLETED</option>
+                  <option value="WITHDRAWN">WITHDRAWN</option>
+                  <option value="CANCELLED">CANCELLED</option>
+                </select>
+              </label>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Cohort</span>
+                <select
+                  value={editForm.cohort_id}
+                  onChange={(e) => setEditForm((f) => ({ ...f, cohort_id: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                >
+                  <option value="">Select Cohort</option>
+                  {cohorts.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.cohort_code} — {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Agreed Tuition Fee (₦)</span>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={editForm.agreed_tuition_fee}
+                  onChange={(e) => setEditForm((f) => ({ ...f, agreed_tuition_fee: e.target.value }))}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
+                />
+              </label>
+              {editError && (
+                <div style={{ color: '#B91C1C', background: '#FEF2F2', padding: '8px', borderRadius: '6px', fontSize: '12px' }}>
+                  {editError}
+                </div>
+              )}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
+              <button
+                type="button"
+                className="cp-btn sm secondary"
+                disabled={isSavingEdit}
+                onClick={() => setEditingEnrolment(null)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="cp-btn sm primary" disabled={isSavingEdit}>
+                {isSavingEdit ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
