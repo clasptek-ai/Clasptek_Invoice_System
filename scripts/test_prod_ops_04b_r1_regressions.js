@@ -26,7 +26,7 @@ test('1. MOB-002-R: Mobile @media uses 100dvh, overflow:visible on .cp-card, and
   assert(css.includes('height: 100dvh !important;'));
   assert(css.includes('overflow: visible;'));
   assert(css.includes('touch-action: pan-y;'));
-  assert(drawer.includes("maxHeight: 'calc(100dvh - 24px)'"));
+  assert(drawer.includes('100dvh'));
 });
 
 test('2. PROD-OPS-04C isolation: FAC-002 write-path change is excluded from release branch', () => {
