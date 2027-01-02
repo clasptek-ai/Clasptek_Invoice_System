@@ -1516,7 +1516,7 @@ code, pre, kbd {
   }
 }
 
-/* Modals & Overlays (Exact legacy public/index.html line 734) */
+/* Modals & Overlays (PROD-OPS-04B Batch 1: SYS-01 & SYS-04 scroll integrity) */
 .cp-modal-overlay {
   position: fixed;
   inset: 0;
@@ -1526,7 +1526,7 @@ code, pre, kbd {
   align-items: center;
   justify-content: center;
   z-index: 1000;
-  padding: var(--space-5, 20px);
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
   overscroll-behavior: contain;
 }
 body.cp-modal-open {
@@ -1536,8 +1536,9 @@ body.cp-modal-open {
   background: var(--surface-0, #FFFFFF);
   border-radius: var(--radius-lg, 10px);
   width: 100%;
-  max-width: 600px;
+  max-width: min(600px, calc(100vw - 24px));
   max-height: 90vh;
+  max-height: calc(100dvh - 24px);
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-xl, 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04));
@@ -1546,19 +1547,30 @@ body.cp-modal-open {
   overscroll-behavior: contain;
   position: relative;
 }
-.cp-modal.large { max-width: 880px; }
-.cp-modal.doc-modal { max-width: 900px; }
+/* SYS-01 fix: allow <form> wrappers between .cp-modal and .cp-modal-body to shrink & scroll */
+.cp-modal > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.cp-modal.large { max-width: min(880px, calc(100vw - 24px)); }
+.cp-modal.doc-modal { max-width: min(900px, calc(100vw - 24px)); }
 .cp-modal-header {
   padding: var(--space-4, 16px) var(--space-5, 20px);
   border-bottom: 1px solid var(--border, #E2E8F0);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   flex-shrink: 0;
 }
 .cp-modal-title {
   font-size: var(--font-size-base, 16px);
   font-weight: var(--font-weight-bold, 700);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .cp-modal-close {
   background: none;
@@ -1567,7 +1579,12 @@ body.cp-modal-open {
   line-height: 1;
   color: var(--text-muted, #64748B);
   cursor: pointer;
-  padding: var(--space-1, 4px);
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   border-radius: var(--radius-sm, 4px);
 }
 .cp-modal-close:hover {
@@ -1577,7 +1594,11 @@ body.cp-modal-open {
 .cp-modal-body {
   padding: var(--space-5, 20px);
   overflow-y: auto;
-  flex: 1;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-wrap: anywhere;
 }
 .cp-modal-footer {
   padding: var(--space-3, 12px) var(--space-5, 20px);
@@ -1585,6 +1606,7 @@ body.cp-modal-open {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: var(--space-2, 8px);
   flex-shrink: 0;
   background: var(--surface-1, #F8FAFC);
