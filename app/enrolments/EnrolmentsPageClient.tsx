@@ -61,9 +61,8 @@ export function EnrolmentsPageClient({
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [detailsEnrolment, setDetailsEnrolment] = useState<Enrolment | null>(null);
   const [editingEnrolment, setEditingEnrolment] = useState<Enrolment | null>(null);
-  const [editForm, setEditForm] = useState<{ status: string; agreed_tuition_fee: string; cohort_id: string }>({
+  const [editForm, setEditForm] = useState<{ status: string; cohort_id: string }>({
     status: 'ACTIVE',
-    agreed_tuition_fee: '0',
     cohort_id: '',
   });
   const [editError, setEditError] = useState<string | null>(null);
@@ -74,7 +73,6 @@ export function EnrolmentsPageClient({
     setEditingEnrolment(en);
     setEditForm({
       status: String(en.status || 'ACTIVE').toUpperCase(),
-      agreed_tuition_fee: String(en.agreed_tuition_fee ?? 0),
       cohort_id: en.cohort_id || '',
     });
   }, []);
@@ -83,11 +81,6 @@ export function EnrolmentsPageClient({
     async (e: React.FormEvent) => {
       e.preventDefault();
       if (!editingEnrolment || isSavingEdit) return;
-      const feeNum = Number(editForm.agreed_tuition_fee);
-      if (!Number.isFinite(feeNum) || feeNum < 0) {
-        setEditError('Agreed tuition fee must be a non-negative number.');
-        return;
-      }
       if (!editForm.cohort_id) {
         setEditError('Please select a valid cohort.');
         return;
@@ -100,7 +93,6 @@ export function EnrolmentsPageClient({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             status: editForm.status,
-            agreed_tuition_fee: feeNum,
             cohort_id: editForm.cohort_id,
           }),
         });
@@ -114,7 +106,6 @@ export function EnrolmentsPageClient({
               ? {
                   ...row,
                   status: (data.enrolment?.status || editForm.status) as Enrolment['status'],
-                  agreed_tuition_fee: data.enrolment?.agreed_tuition_fee ?? feeNum,
                   cohort_id: data.enrolment?.cohort_id || editForm.cohort_id,
                   cohort_name: updatedCohort?.name || row.cohort_name,
                 }
@@ -612,17 +603,6 @@ export function EnrolmentsPageClient({
                     </option>
                   ))}
                 </select>
-              </label>
-              <label>
-                <span style={{ display: 'block', fontWeight: 600, marginBottom: '4px' }}>Agreed Tuition Fee (₦)</span>
-                <input
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={editForm.agreed_tuition_fee}
-                  onChange={(e) => setEditForm((f) => ({ ...f, agreed_tuition_fee: e.target.value }))}
-                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}
-                />
               </label>
               {editError && (
                 <div style={{ color: '#B91C1C', background: '#FEF2F2', padding: '8px', borderRadius: '6px', fontSize: '12px' }}>

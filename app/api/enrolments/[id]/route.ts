@@ -16,6 +16,7 @@ import { createServerClient } from '@/lib/supabase/server';
 export const dynamic = 'force-dynamic';
 
 const VALID_ENROLMENT_STATUSES = ['PENDING', 'ACTIVE', 'COMPLETED', 'WITHDRAWN', 'CANCELLED'];
+const ALLOWED_ENROLMENT_EDIT_FIELDS = new Set(['status', 'cohort_id', 'notes']);
 
 export async function GET(
   _request: NextRequest,
@@ -86,8 +87,16 @@ export async function PATCH(
     }
 
     const body = await request.json().catch(() => null);
-    if (!body || typeof body !== 'object') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return NextResponse.json({ error: 'Valid JSON request body is required.' }, { status: 400 });
+    }
+
+    const rejectedKeys = Object.keys(body).filter((k) => !ALLOWED_ENROLMENT_EDIT_FIELDS.has(k));
+    if (rejectedKeys.length > 0) {
+      return NextResponse.json(
+        { error: `Disallowed or immutable field(s): ${rejectedKeys.join(', ')}.` },
+        { status: 400 }
+      );
     }
 
     const updates: Record<string, unknown> = {};
@@ -101,17 +110,6 @@ export async function PATCH(
         );
       }
       updates.status = nextStatus;
-    }
-
-    if (body.agreed_tuition_fee !== undefined) {
-      const fee = Number(body.agreed_tuition_fee);
-      if (!Number.isFinite(fee) || fee < 0) {
-        return NextResponse.json(
-          { error: 'Agreed tuition fee must be a non-negative number.' },
-          { status: 400 }
-        );
-      }
-      updates.agreed_tuition_fee = fee;
     }
 
     const supabase = await createServerClient();

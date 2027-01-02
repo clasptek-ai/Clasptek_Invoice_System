@@ -17,7 +17,17 @@ export const dynamic = 'force-dynamic';
 
 const VALID_STATUSES = ['PLANNING', 'UPCOMING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'];
 const VALID_DELIVERY_MODES = ['IN_PERSON', 'ONLINE', 'HYBRID'];
-const EDIT_ALLOWED_ROLES = ['Super Admin', 'Finance Manager'];
+const EDIT_ALLOWED_ROLES = ['Super Admin'];
+const ALLOWED_COHORT_EDIT_FIELDS = new Set([
+  'name',
+  'programme_id',
+  'lead_facilitator_id',
+  'start_date',
+  'end_date',
+  'delivery_mode',
+  'capacity',
+  'status',
+]);
 
 export async function GET(
   _request: NextRequest,
@@ -104,8 +114,16 @@ export async function PATCH(
     }
 
     const body = await request.json().catch(() => null);
-    if (!body || typeof body !== 'object') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return NextResponse.json({ error: 'Valid JSON request body is required.' }, { status: 400 });
+    }
+
+    const rejectedKeys = Object.keys(body).filter((k) => !ALLOWED_COHORT_EDIT_FIELDS.has(k));
+    if (rejectedKeys.length > 0) {
+      return NextResponse.json(
+        { error: `Disallowed or immutable field(s): ${rejectedKeys.join(', ')}.` },
+        { status: 400 }
+      );
     }
 
     const supabase = await createServerClient();
