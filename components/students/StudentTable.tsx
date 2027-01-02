@@ -1,8 +1,8 @@
 /**
- * components/students/StudentTable.tsx — Phase 4 & Responsive Section 13
- * Responsive 12-column Student & Client Directory Table with Row Selection,
- * Controlled Deletion, and Mobile Card Stack.
- * Reference: index.html lines 24694–24727
+ * components/students/StudentTable.tsx — Responsive Student & Client Directory
+ * Consolidates 12 legacy columns into a compact, zero-overflow 5-column (+ checkbox)
+ * desktop/laptop layout and a complete mobile/tablet card stack (<= 959px).
+ * Preserves all student identity, programme, billing, status, and authorized actions.
  */
 
 'use client';
@@ -69,44 +69,82 @@ export function StudentTable({
   return (
     <>
       <style>{`
-        @media (max-width: 850px) {
+        @media (max-width: 959px) {
           .student-table-desktop { display: none !important; }
           .student-cards-mobile { display: flex !important; flex-direction: column; gap: 10px; }
         }
-        @media (min-width: 851px) {
+        @media (min-width: 960px) {
           .student-table-desktop { display: block !important; }
           .student-cards-mobile { display: none !important; }
         }
+        .student-dir-table {
+          width: 100%;
+          table-layout: fixed;
+          border-collapse: collapse;
+        }
+        .student-dir-table th,
+        .student-dir-table td {
+          vertical-align: top;
+          overflow-wrap: anywhere;
+          word-break: break-word;
+          padding: 10px 8px;
+        }
+        .student-card-item {
+          min-width: 0;
+          max-width: 100%;
+          box-sizing: border-box;
+          overflow-wrap: anywhere;
+          word-break: break-word;
+        }
+        .student-card-actions .cp-btn {
+          min-height: 36px;
+        }
+        @media (max-width: 600px) {
+          .student-card-actions .cp-btn {
+            min-height: 40px;
+          }
+        }
       `}</style>
 
-      {/* Desktop & Tablet Table (Scrolls within its own container, never causes whole-page overflow) */}
-      <div className="cp-table-wrap cp-table-desktop student-table-desktop" style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
-        <table className="cp-table">
+      {/* Desktop & Laptop Table (fits cleanly within expanded/collapsed sidebar content width) */}
+      <div
+        className="cp-table-wrap cp-table-desktop student-table-desktop"
+        style={{ width: '100%', maxWidth: '100%', overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}
+      >
+        <table className="cp-table student-dir-table">
           <thead>
             <tr>
               {onToggleSelect && (
-                <th style={{ width: '42px', textAlign: 'center', padding: '8px' }}>
+                <th style={{ width: '38px', textAlign: 'center', padding: '10px 4px' }}>
                   <input
                     type="checkbox"
                     ref={headerCheckboxRef}
                     checked={isAllSelected}
                     onChange={onToggleSelectAll}
                     aria-label="Select all visible records"
-                    style={{ cursor: 'pointer', transform: 'scale(1.15)' }}
+                    style={{ cursor: 'pointer', transform: 'scale(1.1)' }}
                   />
                 </th>
               )}
-              <SortableHeader label="Student / Client Name" field="name" currentSort={sortField} currentOrder={sortOrder} onSort={onSort} style={{ minWidth: '140px', maxWidth: '200px' }} />
-              <SortableHeader label="Student ID" field="student_number" currentSort={sortField} currentOrder={sortOrder} onSort={onSort} style={{ width: '90px' }} />
-              <th style={{ minWidth: '130px', maxWidth: '180px' }}>Programmes</th>
-              <th className="cp-col-secondary">Contact</th>
-              <th className="cp-col-secondary" style={{ textAlign: 'right' }}>Total Invoiced</th>
-              <th className="cp-col-secondary" style={{ textAlign: 'right' }}>Total Paid</th>
-              <th style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>Outstanding Balance</th>
-              <th className="cp-col-tertiary">Enrolment</th>
-              <th>Financial Status</th>
-              <SortableHeader label="Training Status" field="training_status" currentSort={sortField} currentOrder={sortOrder} onSort={onSort} className="cp-col-secondary" />
-              <th style={{ textAlign: 'center', minWidth: '130px' }}>Action</th>
+              <SortableHeader
+                label="Student / Client"
+                field="name"
+                currentSort={sortField}
+                currentOrder={sortOrder}
+                onSort={onSort}
+                style={{ width: '28%' }}
+              />
+              <th style={{ width: '19%' }}>Programme</th>
+              <th style={{ width: '17%', textAlign: 'right' }}>Balance</th>
+              <SortableHeader
+                label="Status"
+                field="training_status"
+                currentSort={sortField}
+                currentOrder={sortOrder}
+                onSort={onSort}
+                style={{ width: '17%' }}
+              />
+              <th style={{ width: '19%', textAlign: 'center' }}>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -124,7 +162,7 @@ export function StudentTable({
                   {/* Row Selection Checkbox */}
                   {onToggleSelect && (
                     <td
-                      style={{ textAlign: 'center', width: '42px', padding: '8px' }}
+                      style={{ textAlign: 'center', width: '38px', padding: '10px 4px' }}
                       onClick={(e) => e.stopPropagation()}
                     >
                       <input
@@ -132,64 +170,53 @@ export function StudentTable({
                         checked={isSelected}
                         onChange={() => onToggleSelect(acc.id)}
                         aria-label={`Select ${acc.name}`}
-                        style={{ cursor: 'pointer', transform: 'scale(1.15)' }}
+                        style={{ cursor: 'pointer', transform: 'scale(1.1)' }}
                       />
                     </td>
                   )}
 
-                  {/* Student Name */}
+                  {/* Identity Column: Name, Student ID, Email/Phone, Parent */}
                   <td
-                    style={{
-                      fontWeight: 700,
-                      color: 'var(--primary, #0F172A)',
-                      cursor: 'pointer',
-                      maxWidth: '200px',
-                    }}
+                    style={{ cursor: 'pointer' }}
                     onClick={() => onOpenProfile(acc.id)}
                   >
-                    <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={acc.name}>
+                    <div
+                      style={{ fontWeight: 700, color: 'var(--primary, #0F172A)', fontSize: '13px', lineHeight: 1.3 }}
+                      title={acc.name}
+                    >
                       {acc.name}
                     </div>
-                    {acc.parent_name && (
-                      <div style={{ fontSize: '11px', fontWeight: 400, color: 'var(--text-muted, #64748B)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        Parent: {acc.parent_name}
-                      </div>
-                    )}
-                    {acc.email && (
-                      <div style={{ fontSize: '11px', fontWeight: 400, color: 'var(--text-muted, #64748B)', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {acc.email}
-                      </div>
-                    )}
-                  </td>
-
-                  {/* Student ID */}
-                  <td style={{ whiteSpace: 'nowrap' }}>
-                    {acc.student_number ? (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', marginTop: '3px' }}>
                       <span
                         style={{
                           fontFamily: 'var(--font-mono, monospace)',
                           fontWeight: 700,
                           color: 'var(--primary, #0F172A)',
-                          fontSize: '12px',
+                          fontSize: '11px',
+                          background: 'var(--surface-2, #F1F5F9)',
+                          border: '1px solid var(--border, #E2E8F0)',
+                          borderRadius: '4px',
+                          padding: '1px 5px',
                         }}
                       >
-                        {acc.student_number}
+                        {acc.student_number || '—'}
                       </span>
-                    ) : (
-                      <span style={{ color: 'var(--text-muted, #64748B)', fontSize: '11px' }}>—</span>
+                      {acc.parent_name && (
+                        <span style={{ fontSize: '11px', color: 'var(--text-muted, #64748B)' }}>
+                          Parent: {acc.parent_name}
+                        </span>
+                      )}
+                    </div>
+                    {(acc.email || acc.phone) && (
+                      <div style={{ fontSize: '11.5px', color: 'var(--text-muted, #64748B)', marginTop: '3px', lineHeight: 1.35 }}>
+                        {acc.email && <div>{acc.email}</div>}
+                        {acc.phone && <div>{acc.phone}</div>}
+                      </div>
                     )}
                   </td>
 
-                  {/* Programmes List */}
-                  <td
-                    style={{
-                      maxWidth: 180,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                    title={acc.programmes_list || 'Not specified'}
-                  >
+                  {/* Programme Column */}
+                  <td title={acc.programmes_list || 'Not specified'}>
                     {isMultipleProgs ? (
                       <span
                         className="cp-pill"
@@ -199,83 +226,70 @@ export function StudentTable({
                           border: '1px solid #BFDBFE',
                           fontSize: '11px',
                           fontWeight: 600,
+                          display: 'inline-block',
+                          whiteSpace: 'normal',
+                          lineHeight: 1.25,
                         }}
                       >
-                        Multiple Programmes
+                        {acc.programmes_list}
                       </span>
                     ) : (
-                      <span style={{ fontWeight: 600, fontSize: '12.5px' }}>
+                      <span style={{ fontWeight: 600, fontSize: '12.5px', lineHeight: 1.35 }}>
                         {acc.programmes_list || 'Not specified'}
                       </span>
                     )}
                   </td>
 
-                  {/* Contact */}
-                  <td className="cp-col-secondary">
-                    {acc.phone || 'N/A'}
-                    <br />
-                    <span style={{ color: 'var(--text-muted, #64748B)', fontSize: '11px' }}>
-                      {acc.email || 'N/A'}
-                    </span>
-                  </td>
-
-                  {/* Financials */}
-                  <td className="cp-col-secondary" style={{ textAlign: 'right', fontWeight: 600 }}>{fmtMoney(acc.total_invoiced)}</td>
-                  <td className="cp-col-secondary" style={{ textAlign: 'right', fontWeight: 600, color: 'var(--success, #16A34A)' }}>
-                    {fmtMoney(acc.total_paid)}
-                  </td>
-                  <td
-                    style={{
-                      textAlign: 'right',
-                      fontWeight: 700,
-                      color: acc.balance > 0 ? 'var(--warning, #D97706)' : 'var(--success, #16A34A)',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {fmtMoney(acc.balance)}
-                  </td>
-
-                  {/* Enrolment Status */}
-                  <td className="cp-col-tertiary">
-                    {acc.is_enrolled ? (
-                      <span className="cp-pill active">Enrolled</span>
-                    ) : (
-                      <span
-                        className="cp-pill draft"
-                        style={{ background: '#F1F5F9', color: '#475569', border: '1px solid #CBD5E1' }}
-                      >
-                        Not yet enrolled
-                      </span>
-                    )}
-                  </td>
-
-                  {/* Financial Status */}
-                  <td>
-                    <span className={`cp-pill ${acc.financial_status.toLowerCase()}`}>
-                      {acc.status_display}
-                    </span>
-                  </td>
-
-                  {/* Training Status */}
-                  <td className="cp-col-secondary">
-                    <span
-                      className={`cp-pill ${
-                        acc.training_status === 'ACTIVE'
-                          ? 'active'
-                          : acc.training_status === 'COMPLETED'
-                          ? 'paid'
-                          : 'draft'
-                      }`}
+                  {/* Balance Column (with Invoiced / Paid sublines preserved) */}
+                  <td style={{ textAlign: 'right' }}>
+                    <div
+                      style={{
+                        fontWeight: 800,
+                        fontSize: '13px',
+                        color: acc.balance > 0 ? 'var(--warning, #D97706)' : 'var(--success, #16A34A)',
+                        whiteSpace: 'nowrap',
+                      }}
                     >
-                      {acc.training_status || 'ACTIVE'}
-                    </span>
+                      {fmtMoney(acc.balance)}
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted, #64748B)', marginTop: '3px', lineHeight: 1.35 }}>
+                      <div>Inv: {fmtMoney(acc.total_invoiced)}</div>
+                      <div style={{ color: 'var(--success, #16A34A)' }}>Paid: {fmtMoney(acc.total_paid)}</div>
+                    </div>
                   </td>
 
-                  {/* Action Group */}
+                  {/* Combined Status Column: Enrolment, Financial, Training */}
+                  <td>
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                      {acc.is_enrolled ? (
+                        <span className="cp-pill active" style={{ fontSize: '10.5px' }}>Enrolled</span>
+                      ) : (
+                        <span
+                          className="cp-pill draft"
+                          style={{ background: '#F1F5F9', color: '#475569', border: '1px solid #CBD5E1', fontSize: '10.5px' }}
+                        >
+                          Not yet enrolled
+                        </span>
+                      )}
+                      <span className={`cp-pill ${acc.financial_status.toLowerCase()}`} style={{ fontSize: '10.5px' }}>
+                        {acc.status_display}
+                      </span>
+                      {acc.training_status && acc.training_status !== 'ACTIVE' && (
+                        <span
+                          className={`cp-pill ${acc.training_status === 'COMPLETED' ? 'paid' : 'draft'}`}
+                          style={{ fontSize: '10px' }}
+                        >
+                          {acc.training_status}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+
+                  {/* Action Group (Consolidated: View Profile, Edit, authorized Delete) */}
                   <td style={{ textAlign: 'center' }}>
                     <div
                       className="cp-action-group"
-                      style={{ display: 'flex', justifyContent: 'center', gap: '4px', flexWrap: 'nowrap' }}
+                      style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}
                     >
                       <button
                         type="button"
@@ -283,7 +297,7 @@ export function StudentTable({
                         onClick={() => onOpenProfile(acc.id)}
                         title="View Student Profile & Dossier"
                         aria-label={`View Profile for ${acc.name}`}
-                        style={{ padding: '4px 8px', fontSize: '12px', fontWeight: 600 }}
+                        style={{ padding: '5px 8px', fontSize: '11.5px', fontWeight: 600, whiteSpace: 'nowrap' }}
                       >
                         👤 View Profile
                       </button>
@@ -293,7 +307,7 @@ export function StudentTable({
                         onClick={() => (onEditStudent ? onEditStudent(acc.id) : onOpenProfile(acc.id))}
                         title="Edit Student"
                         aria-label={`Edit ${acc.name}`}
-                        style={{ padding: '4px 8px', fontSize: '12px' }}
+                        style={{ padding: '5px 8px', fontSize: '11.5px', whiteSpace: 'nowrap' }}
                       >
                         ✏️ Edit
                       </button>
@@ -306,7 +320,8 @@ export function StudentTable({
                             onDeleteStudent(acc.id);
                           }}
                           title="Delete Record"
-                          style={{ padding: '4px 6px', fontSize: '12px', color: '#DC2626' }}
+                          aria-label={`Delete ${acc.name}`}
+                          style={{ padding: '5px 7px', fontSize: '11.5px', color: '#DC2626' }}
                         >
                           🗑️
                         </button>
@@ -320,8 +335,8 @@ export function StudentTable({
         </table>
       </div>
 
-      {/* Mobile Card Stack */}
-      <div className="cp-cards-mobile student-cards-mobile" style={{ gap: '10px' }}>
+      {/* Mobile & Compact Tablet Card Stack (<= 959px) */}
+      <div className="cp-cards-mobile student-cards-mobile" style={{ width: '100%', maxWidth: '100%' }}>
         {students.map((acc) => {
           const isSelected = selectedIds.has(acc.id);
           const isMultipleProgs = acc.programmes_list?.startsWith('Multiple Programmes');
@@ -329,7 +344,7 @@ export function StudentTable({
           return (
             <div
               key={acc.id}
-              className="cp-card"
+              className="cp-card student-card-item"
               style={{
                 padding: '14px',
                 cursor: 'pointer',
@@ -343,11 +358,11 @@ export function StudentTable({
               role="button"
               tabIndex={0}
               onKeyDown={(e) => e.key === 'Enter' && onOpenProfile(acc.id)}
-              aria-label={`View dossier for ${acc.name}`}
+              aria-label={`View profile for ${acc.name}`}
             >
-              {/* Header: Checkbox + Name & Student ID */}
-              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '8px' }}>
-                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+              {/* Header: Checkbox + Name / Programme + Student ID */}
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', minWidth: 0, flex: '1 1 180px' }}>
                   {onToggleSelect && (
                     <input
                       type="checkbox"
@@ -355,56 +370,70 @@ export function StudentTable({
                       onClick={(e) => e.stopPropagation()}
                       onChange={() => onToggleSelect(acc.id)}
                       aria-label={`Select ${acc.name}`}
-                      style={{ cursor: 'pointer', marginTop: '3px', transform: 'scale(1.15)' }}
+                      style={{ cursor: 'pointer', marginTop: '3px', transform: 'scale(1.15)', flexShrink: 0 }}
                     />
                   )}
-                  <div>
-                    <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: 'var(--text-primary, #0F172A)' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <h4 style={{ margin: 0, fontSize: '15px', fontWeight: 800, color: 'var(--text-primary, #0F172A)', lineHeight: 1.3 }}>
                       {acc.name}
                     </h4>
-                    <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                    <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px', lineHeight: 1.35 }}>
                       {isMultipleProgs ? (
-                        <span style={{ color: '#1E40AF', fontWeight: 600 }}>Multiple Programmes</span>
+                        <span style={{ color: '#1E40AF', fontWeight: 600 }}>{acc.programmes_list}</span>
                       ) : (
                         acc.programmes_list || 'Not specified'
                       )}
                     </div>
                   </div>
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
+                <span
+                  style={{
+                    fontFamily: 'var(--font-mono, monospace)',
+                    fontWeight: 800,
+                    fontSize: '11px',
+                    padding: '2px 8px',
+                    borderRadius: '4px',
+                    background: 'var(--surface-2, #F1F5F9)',
+                    border: '1px solid var(--border, #E2E8F0)',
+                    color: 'var(--text-primary)',
+                    flexShrink: 0,
+                  }}
+                >
+                  {acc.student_number || 'STU-—'}
+                </span>
+              </div>
+
+              {/* Status Pills Row: Enrolment + Financial + Training */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                {acc.is_enrolled ? (
+                  <span className="cp-pill active" style={{ fontSize: '10.5px' }}>Enrolled</span>
+                ) : (
+                  <span className="cp-pill draft" style={{ fontSize: '10.5px' }}>Not yet enrolled</span>
+                )}
+                <span className={`cp-pill ${acc.financial_status.toLowerCase()}`} style={{ fontSize: '10.5px' }}>
+                  {acc.status_display}
+                </span>
+                {acc.training_status && acc.training_status !== 'ACTIVE' && (
                   <span
-                    style={{
-                      fontFamily: 'var(--font-mono, monospace)',
-                      fontWeight: 800,
-                      fontSize: '11px',
-                      padding: '2px 8px',
-                      borderRadius: '4px',
-                      background: 'var(--surface-2, #F1F5F9)',
-                      border: '1px solid var(--border, #E2E8F0)',
-                      color: 'var(--text-primary)',
-                    }}
+                    className={`cp-pill ${acc.training_status === 'COMPLETED' ? 'paid' : 'draft'}`}
+                    style={{ fontSize: '10.5px' }}
                   >
-                    {acc.student_number || 'STU-—'}
+                    {acc.training_status}
                   </span>
-                  {acc.is_enrolled ? (
-                    <span className="cp-pill active" style={{ fontSize: '10.5px' }}>Enrolled</span>
-                  ) : (
-                    <span className="cp-pill draft" style={{ fontSize: '10.5px' }}>Not yet enrolled</span>
-                  )}
-                </div>
+                )}
               </div>
 
               {/* Financial Summary Strip */}
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(85px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(84px, 1fr))',
                   gap: '8px',
                   background: 'var(--surface-1, #F8FAFC)',
                   padding: '10px',
                   borderRadius: '6px',
                   border: '1px solid var(--border)',
-                  fontSize: '11.5px',
+                  fontSize: '12px',
                 }}
               >
                 <div>
@@ -423,51 +452,66 @@ export function StudentTable({
                 </div>
               </div>
 
-              {/* Footer with Contact and Actions */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '6px', borderTop: '1px solid var(--border)' }}>
-                <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                  {acc.phone || acc.email || 'No contact on file'}
-                </div>
+              {/* Contact Info */}
+              <div style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.35 }}>
+                {acc.email && <div>{acc.email}</div>}
+                {acc.phone && <div>{acc.phone}</div>}
+                {!acc.email && !acc.phone && <div>No contact on file</div>}
+              </div>
 
-                <div style={{ display: 'flex', gap: '6px' }}>
+              {/* Actions */}
+              <div
+                className="student-card-actions"
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  gap: '8px',
+                  paddingTop: '8px',
+                  borderTop: '1px solid var(--border)',
+                }}
+              >
+                <button
+                  type="button"
+                  className="cp-btn sm secondary btnOpenProfile"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenProfile(acc.id);
+                  }}
+                  aria-label={`View Profile for ${acc.name}`}
+                  style={{ padding: '6px 12px', fontSize: '12px', fontWeight: 600 }}
+                >
+                  👤 View Profile
+                </button>
+                <button
+                  type="button"
+                  className="cp-btn sm secondary btnEditStudent"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onEditStudent) onEditStudent(acc.id);
+                    else onOpenProfile(acc.id);
+                  }}
+                  aria-label={`Edit ${acc.name}`}
+                  style={{ padding: '6px 12px', fontSize: '12px' }}
+                >
+                  ✏️ Edit
+                </button>
+                {onDeleteStudent && canDelete && (
                   <button
                     type="button"
-                    className="cp-btn sm secondary"
+                    className="cp-btn sm secondary btnDeleteStudent"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onOpenProfile(acc.id);
+                      onDeleteStudent(acc.id);
                     }}
-                    style={{ padding: '4px 10px', fontSize: '11.5px', fontWeight: 600 }}
+                    style={{ padding: '6px 10px', fontSize: '12px', color: '#DC2626' }}
+                    title="Delete Record"
+                    aria-label={`Delete ${acc.name}`}
                   >
-                    👤 Dossier
+                    🗑️
                   </button>
-                  <button
-                    type="button"
-                    className="cp-btn sm secondary"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (onEditStudent) onEditStudent(acc.id);
-                      else onOpenProfile(acc.id);
-                    }}
-                    style={{ padding: '4px 8px', fontSize: '11.5px' }}
-                  >
-                    ✏️
-                  </button>
-                  {onDeleteStudent && canDelete && (
-                    <button
-                      type="button"
-                      className="cp-btn sm secondary"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteStudent(acc.id);
-                      }}
-                      style={{ padding: '4px 8px', fontSize: '11.5px', color: '#DC2626' }}
-                      title="Delete Record"
-                    >
-                      🗑️
-                    </button>
-                  )}
-                </div>
+                )}
               </div>
             </div>
           );

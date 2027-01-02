@@ -57,7 +57,7 @@ export function StudentFilters({
       }}
     >
       {/* Search Input */}
-      <div className="cp-field" style={{ flex: '2 1 240px', minWidth: '180px', margin: 0 }}>
+      <div className="cp-field" style={{ flex: '2 1 200px', minWidth: 0, width: '100%', margin: 0 }}>
         <input
           type="text"
           id="accountSearchInput"
@@ -71,7 +71,7 @@ export function StudentFilters({
 
       {/* Programme Filter */}
       {onProgrammeChange && (
-        <div className="cp-field" style={{ flex: '1 1 180px', minWidth: '140px', margin: 0 }}>
+        <div className="cp-field" style={{ flex: '1 1 150px', minWidth: 0, margin: 0 }}>
           <select
             id="studentProgrammeFilter"
             value={currentProgrammeId}
@@ -92,7 +92,7 @@ export function StudentFilters({
 
       {/* Enrolment Status Filter */}
       {onEnrolmentStatusChange && (
-        <div className="cp-field" style={{ flex: '1 1 150px', minWidth: '130px', margin: 0 }}>
+        <div className="cp-field" style={{ flex: '1 1 130px', minWidth: 0, margin: 0 }}>
           <select
             id="studentEnrolmentFilter"
             value={currentEnrolmentStatus}
@@ -110,7 +110,7 @@ export function StudentFilters({
 
       {/* Financial Status Filter */}
       {onFinancialStatusChange && (
-        <div className="cp-field" style={{ flex: '1 1 160px', minWidth: '140px', margin: 0 }}>
+        <div className="cp-field" style={{ flex: '1 1 140px', minWidth: 0, margin: 0 }}>
           <select
             id="studentFinancialFilter"
             value={currentFinancialStatus}
@@ -131,7 +131,7 @@ export function StudentFilters({
 
       {/* Training Status Filter */}
       {onStatusChange && (
-        <div className="cp-field" style={{ flex: '1 1 140px', minWidth: '120px', margin: 0 }}>
+        <div className="cp-field" style={{ flex: '1 1 120px', minWidth: 0, margin: 0 }}>
           <select
             id="studentStatusFilter"
             value={currentStatus}
