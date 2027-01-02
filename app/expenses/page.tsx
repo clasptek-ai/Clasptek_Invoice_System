@@ -38,7 +38,7 @@ export default async function ExpensesPage() {
   const groups = getAuthoritativeExpenseGroups();
 
   return (
-    <div className="cp-main-area" style={{ flex: 1, padding: '24px 32px', overflowY: 'auto' }}>
+    <div className="cp-page-inner">
       <ExpensesPageClient
         initialExpenses={expenses}
         expenseGroups={groups}

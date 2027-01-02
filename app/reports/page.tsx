@@ -32,7 +32,7 @@ export default async function ReportsPage() {
   ]);
 
   return (
-    <div className="cp-main-area" style={{ flex: 1, padding: '24px 32px', overflowY: 'auto' }}>
+    <div className="cp-page-inner">
       <ReportsPageClient
         initialReports={initialReports}
         financeMetrics={financeMetrics}

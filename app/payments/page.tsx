@@ -45,7 +45,7 @@ export default async function PaymentsPage() {
     }));
 
   return (
-    <div className="cp-main-area" style={{ flex: 1, padding: '24px 32px', overflowY: 'auto' }}>
+    <div className="cp-page-inner">
       <PaymentsPageClient
         initialPayments={payments}
         targetInvoices={targetInvoices}

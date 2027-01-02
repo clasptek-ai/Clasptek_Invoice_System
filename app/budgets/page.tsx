@@ -34,7 +34,7 @@ export default async function BudgetsPage() {
   const expenseGroups = getAuthoritativeExpenseGroups();
 
   return (
-    <div className="cp-main-area" style={{ flex: 1, padding: '24px 32px', overflowY: 'auto' }}>
+    <div className="cp-page-inner">
       <BudgetsPageClient
         initialSummary={summary}
         expenseGroups={expenseGroups}

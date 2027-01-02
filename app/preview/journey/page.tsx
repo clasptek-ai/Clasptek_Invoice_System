@@ -150,7 +150,7 @@ export default function PreviewJourneyPage() {
   };
 
   return (
-    <div className="cp-main-area" style={{ flex: 1, padding: '28px 36px', maxWidth: '1200px', margin: '0 auto', width: '100%' }}>
+    <div className="cp-page-inner" style={{ maxWidth: '1200px', margin: '0 auto' }}>
       {/* Header Banner */}
       <div style={{ marginBottom: '24px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '16px' }}>
         <div>

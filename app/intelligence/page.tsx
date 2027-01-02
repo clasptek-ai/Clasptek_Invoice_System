@@ -27,7 +27,7 @@ export default async function IntelligencePage() {
   const initialMetrics = await getManagementDashboardMetrics(tenantId, 'all_time');
 
   return (
-    <div className="cp-main-area" style={{ flex: 1, padding: '24px 32px', overflowY: 'auto' }}>
+    <div className="cp-page-inner">
       <IntelligencePageClient initialMetrics={initialMetrics} />
     </div>
   );

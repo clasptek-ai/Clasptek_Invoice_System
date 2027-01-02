@@ -149,7 +149,7 @@ export function FacilitatorReportsPageClient({
   };
 
   return (
-    <div className="cp-main-area" style={{ padding: '24px 28px', maxWidth: 1400, margin: '0 auto' }}>
+    <div className="cp-page-inner" style={{ maxWidth: 1400, margin: '0 auto' }}>
       {/* Feedback banner */}
       {feedbackMsg && (
         <div
