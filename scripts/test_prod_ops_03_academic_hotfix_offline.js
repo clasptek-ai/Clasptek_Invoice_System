@@ -46,7 +46,8 @@ test('3. Enrolments [id] API enforces Super Admin-only auth and tenant scoping',
   assert(enrRoute.includes("if (session.role !== 'Super Admin')"));
   assert(enrRoute.includes(".eq('tenant_id', session.tenantId)"));
   assert(enrRoute.includes('VALID_ENROLMENT_STATUSES'));
-  assert(enrRoute.includes('!Number.isFinite(fee) || fee < 0'));
+  assert(enrRoute.includes('ALLOWED_ENROLMENT_EDIT_FIELDS'));
+  assert(!enrRoute.includes('agreed_tuition_fee'), 'agreed_tuition_fee must be disallowed in enrolment edit');
   assert(enrRoute.includes("status: 401"));
   assert(enrRoute.includes("status: 403"));
 });
@@ -60,7 +61,7 @@ test('4. Cohorts Details and Edit modals wired while preserving roster and close
 });
 
 test('5. Cohorts [id] API enforces role, tenant scoping, date & capacity validation', () => {
-  assert(cohRoute.includes("const EDIT_ALLOWED_ROLES = ['Super Admin', 'Finance Manager']"));
+  assert(cohRoute.includes("const EDIT_ALLOWED_ROLES = ['Super Admin']"));
   assert(cohRoute.includes(".eq('tenant_id', session.tenantId)"));
   assert(cohRoute.includes('end_date cannot be earlier') || cohRoute.includes('End Date cannot be earlier than Start Date.'));
   assert(cohRoute.includes('!Number.isInteger(cap) || cap < 1'));
