@@ -264,12 +264,14 @@ code, pre, kbd {
    AUTHORITATIVE CLASPTEK APPLICATION SHELL & VISUAL SYSTEM
    ============================================================================= */
 
-/* Main App Layout */
+/* Main App Layout (PROD-OPS-04B Batch 2: 100dvh with 100vh fallback) */
 .cp-layout, .app-shell {
   display: flex;
   width: 100%;
   height: 100vh;
   max-height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
   max-width: 100vw;
   overflow: hidden;
   background: var(--neutral-bg);
@@ -286,6 +288,8 @@ code, pre, kbd {
   top: 0;
   height: 100vh;
   max-height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
   transition: width 0.2s ease, transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
   z-index: 100;
   flex-shrink: 0;
@@ -588,11 +592,14 @@ code, pre, kbd {
 .cp-signout-btn:hover { color: var(--danger); background: var(--danger-bg); }
 .cp-signout-btn:focus-visible { outline: 2px solid var(--interactive); }
 
-/* Main Area */
+/* Main Area (PROD-OPS-04B Batch 2: 100dvh with 100vh fallback) */
 .cp-main-area, .app-content {
   flex: 1;
   height: 100vh;
   max-height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
@@ -602,6 +609,19 @@ code, pre, kbd {
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   scroll-behavior: smooth;
+}
+
+/* Inner responsive page wrapper replacing double-nested .cp-main-area (PROD-OPS-04B Batch 3) */
+.cp-page-inner {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 16px;
+}
+@media (min-width: 768px) {
+  .cp-page-inner {
+    padding: 24px 28px;
+  }
 }
 
 .cp-content-view, .app-main {
