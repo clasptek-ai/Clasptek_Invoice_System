@@ -46,17 +46,20 @@ export default async function FacilitatorReportsPage({ searchParams }: PageProps
       search: searchQuery,
     }),
     getTrainingCohorts(),
-    supabase.from('personnel').select('id, name, first_name, last_name, role, status'),
+    supabase
+      .from('personnel')
+      .select('id, full_name, job_title, employment_status')
+      .eq('tenant_id', session.tenantId),
   ]);
 
   const reports = reportsRes.data || [];
   const cohorts = cohortsRes.data || [];
   const personnel = (personnelRes.data || []).map(
-    (p: { id: string; name?: string; first_name?: string; last_name?: string; role?: string; status?: string }) => ({
+    (p: { id: string; full_name?: string; job_title?: string; employment_status?: string }) => ({
       id: p.id,
-      name: p.name || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Facilitator',
-      role: p.role || 'Facilitator',
-      status: p.status || 'active',
+      name: p.full_name || 'Facilitator lookup unavailable',
+      role: p.job_title || 'Facilitator',
+      status: p.employment_status || 'active',
     })
   );
 

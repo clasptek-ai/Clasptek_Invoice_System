@@ -943,7 +943,11 @@ export async function getFacilitatorReports(filters?: {
         metadata: r.metadata || {},
         createdAt: r.created_at,
         updatedAt: r.updated_at,
-        facilitatorName: persMap.get(r.facilitator_id) || 'Facilitator',
+        facilitatorName: !r.facilitator_id
+          ? 'Unassigned'
+          : personnelRes.error
+          ? 'Facilitator lookup unavailable'
+          : persMap.get(r.facilitator_id) || 'Facilitator lookup unavailable',
         cohortCode: cInfo?.code || 'Cohort',
         cohortName: cInfo?.name || '',
         programmeName: cInfo?.programmeName || '',

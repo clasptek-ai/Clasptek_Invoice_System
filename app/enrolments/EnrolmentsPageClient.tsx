@@ -13,6 +13,7 @@ import { EnrolmentKpiStrip } from '@/components/enrolments/EnrolmentKpiStrip';
 import { EnrolmentFilters } from '@/components/enrolments/EnrolmentFilters';
 import { EnrolmentTable } from '@/components/enrolments/EnrolmentTable';
 import { Pagination } from '@/components/tables/Pagination';
+import { DetailsDialog } from '@/components/tables/DetailsDialog';
 import { TableSelectionBar } from '@/components/tables/TableSelectionBar';
 import {
   RecordLifecycleModal,
@@ -454,42 +455,27 @@ export function EnrolmentsPageClient({
         onConfirm={handleConfirmLifecycleAction}
       />
 
-      {/* Row-Level Enrolment Details Modal (Read-Only, Zero DB Mutations) */}
-      {detailsEnrolment && (
-        <div
-          className="cp-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Enrolment Details"
-          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '16px' }}
-          onClick={() => setDetailsEnrolment(null)}
-        >
-          <div
-            className="cp-card"
-            style={{ width: '100%', maxWidth: '520px', padding: '20px', background: 'var(--surface, #fff)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h2 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '12px' }}>
-              Enrolment Details — {detailsEnrolment.enrolment_number || detailsEnrolment.id}
-            </h2>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '13px' }}>
-              <div><strong>Student:</strong><div>{detailsEnrolment.student_name || '—'}</div></div>
-              <div><strong>Email:</strong><div>{detailsEnrolment.student_email || '—'}</div></div>
-              <div><strong>Programme:</strong><div>{detailsEnrolment.programme_name || 'Not specified'}</div></div>
-              <div><strong>Cohort:</strong><div>{detailsEnrolment.cohort_name || '—'}</div></div>
-              <div><strong>Status:</strong><div>{detailsEnrolment.status}</div></div>
-              <div><strong>Agreed Tuition:</strong><div>₦{Number(detailsEnrolment.agreed_tuition_fee || 0).toLocaleString()}</div></div>
-              <div><strong>Attendance:</strong><div>{Number(detailsEnrolment.completion_attendance_pct || 0)}%</div></div>
-              <div><strong>Completion:</strong><div>{detailsEnrolment.completion_status || 'NOT_ELIGIBLE'}</div></div>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
-              <button type="button" className="cp-btn sm secondary" onClick={() => setDetailsEnrolment(null)}>
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Row-Level Enrolment Details Modal (Accessible, Responsive, Read-Only) */}
+      <DetailsDialog
+        isOpen={detailsEnrolment !== null}
+        title={`Enrolment Details — ${detailsEnrolment?.enrolment_number || detailsEnrolment?.id || ''}`}
+        ariaLabel="Enrolment Details"
+        onClose={() => setDetailsEnrolment(null)}
+        fields={
+          detailsEnrolment
+            ? [
+                { label: 'Student', value: detailsEnrolment.student_name || '—' },
+                { label: 'Email', value: detailsEnrolment.student_email || '—' },
+                { label: 'Programme', value: detailsEnrolment.programme_name || 'Not specified', fullWidth: true },
+                { label: 'Cohort', value: detailsEnrolment.cohort_name || '—', fullWidth: true },
+                { label: 'Status', value: detailsEnrolment.status },
+                { label: 'Agreed Tuition', value: `₦${Number(detailsEnrolment.agreed_tuition_fee || 0).toLocaleString()}` },
+                { label: 'Attendance', value: `${Number(detailsEnrolment.completion_attendance_pct || 0)}%` },
+                { label: 'Completion', value: detailsEnrolment.completion_status || 'NOT_ELIGIBLE' },
+              ]
+            : []
+        }
+      />
     </div>
   );
 }

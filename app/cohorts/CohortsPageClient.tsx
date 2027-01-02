@@ -13,6 +13,7 @@ import { CohortKpiStrip } from '@/components/cohorts/CohortKpiStrip';
 import { CohortFilters } from '@/components/cohorts/CohortFilters';
 import { CohortTable } from '@/components/cohorts/CohortTable';
 import { TableSelectionBar } from '@/components/tables/TableSelectionBar';
+import { DetailsDialog } from '@/components/tables/DetailsDialog';
 import { AddCohortModal } from '@/components/cohorts/AddCohortModal';
 import {
   RecordLifecycleModal,
@@ -471,51 +472,35 @@ export function CohortsPageClient({
         onConfirm={handleConfirmLifecycleAction}
       />
 
-      {/* Row-Level Cohort Details Modal (Read-Only, Zero DB Mutations) */}
-      {detailsCohort && (
-        <div
-          className="cp-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Cohort Details"
-          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '16px' }}
-          onClick={() => setDetailsCohort(null)}
-        >
-          <div
-            className="cp-card"
-            style={{ width: '100%', maxWidth: '520px', padding: '20px', background: 'var(--surface, #fff)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h2 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '12px' }}>
-              Cohort Details — {detailsCohort.cohort_code}
-            </h2>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '13px' }}>
-              <div><strong>Name:</strong><div>{detailsCohort.name || '—'}</div></div>
-              <div><strong>Programme:</strong><div>{detailsCohort.programme_name || 'Not specified'}</div></div>
-              <div>
-                <strong>Lead Facilitator:</strong>
-                <div>
-                  {detailsCohort.lead_facilitator_name
+      {/* Row-Level Cohort Details Modal (Accessible, Responsive, Read-Only) */}
+      <DetailsDialog
+        isOpen={detailsCohort !== null}
+        title={`Cohort Details — ${detailsCohort?.cohort_code || ''}`}
+        ariaLabel="Cohort Details"
+        onClose={() => setDetailsCohort(null)}
+        fields={
+          detailsCohort
+            ? [
+                { label: 'Name', value: detailsCohort.name || '—', fullWidth: true },
+                { label: 'Programme', value: detailsCohort.programme_name || 'Not specified', fullWidth: true },
+                {
+                  label: 'Lead Facilitator',
+                  value: detailsCohort.lead_facilitator_name
                     ? detailsCohort.lead_facilitator_name
                     : detailsCohort.lead_facilitator_id
                     ? 'Facilitator lookup unavailable'
-                    : 'Unassigned'}
-                </div>
-              </div>
-              <div><strong>Delivery Mode:</strong><div>{detailsCohort.delivery_mode || '—'}</div></div>
-              <div><strong>Start Date:</strong><div>{detailsCohort.start_date || '—'}</div></div>
-              <div><strong>End Date:</strong><div>{detailsCohort.end_date || '—'}</div></div>
-              <div><strong>Capacity:</strong><div>{detailsCohort.enrolled_count || 0} / {detailsCohort.capacity || 0}</div></div>
-              <div><strong>Status:</strong><div>{detailsCohort.status || '—'}</div></div>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
-              <button type="button" className="cp-btn sm secondary" onClick={() => setDetailsCohort(null)}>
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+                    : 'Unassigned',
+                  fullWidth: true,
+                },
+                { label: 'Delivery Mode', value: detailsCohort.delivery_mode || '—' },
+                { label: 'Status', value: detailsCohort.status || '—' },
+                { label: 'Start Date', value: detailsCohort.start_date || '—' },
+                { label: 'End Date', value: detailsCohort.end_date || '—' },
+                { label: 'Capacity', value: `${detailsCohort.enrolled_count || 0} / ${detailsCohort.capacity || 0}` },
+              ]
+            : []
+        }
+      />
 
       {/* Internal Cohort Creation Modal */}
       <AddCohortModal

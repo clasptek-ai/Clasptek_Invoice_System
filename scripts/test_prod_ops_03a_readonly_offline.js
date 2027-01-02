@@ -36,13 +36,15 @@ test('2. Broken row-level onEditStatus -> handleBulkStatusChange action is remov
 
 test('3. Enrolment Details modal is read-only and contains zero mutation calls', () => {
   assert(enrClient.includes('onSelectEnrolment={(en) => setDetailsEnrolment(en)}'));
-  assert(enrClient.includes('aria-label="Enrolment Details"'));
+  assert(enrClient.includes('ariaLabel="Enrolment Details"'));
+  assert(enrClient.includes('<DetailsDialog'));
   assert(!enrClient.includes('/api/enrolments/${'));
 });
 
 test('4. Cohort Details modal is read-only and preserves roster & close handlers', () => {
   assert(cohClient.includes('onSelectCohort={(c) => setDetailsCohort(c)}'));
-  assert(cohClient.includes('aria-label="Cohort Details"'));
+  assert(cohClient.includes('ariaLabel="Cohort Details"'));
+  assert(cohClient.includes('<DetailsDialog'));
   assert(cohClient.includes('onViewRoster={(c) =>'));
   assert(cohClient.includes('onCloseCohort={isFacilitator ? undefined :'));
   assert(!cohClient.includes('/api/admissions/cohorts/${'));
@@ -59,6 +61,23 @@ test('6. Zero cohorts.metadata or personnel.name regressions introduced', () => 
     assert(!src.includes('cohorts.metadata'));
     assert(!src.includes('personnel.name'));
   }
+});
+
+test('7. DetailsDialog enforces responsive viewport, scrolling, wrapping, scroll-lock and Escape close', () => {
+  const dlg = fs.readFileSync(path.join(ROOT, 'components/tables/DetailsDialog.tsx'), 'utf8');
+  assert(dlg.includes('100dvh'));
+  assert(dlg.includes('overflow-y-auto'));
+  assert(dlg.includes("overflowWrap: 'anywhere'"));
+  assert(dlg.includes("document.body.style.overflow = 'hidden'"));
+  assert(dlg.includes("e.key === 'Escape'"));
+  assert(dlg.includes("minHeight: '44px'"));
+});
+
+test('8. facilitator-reports page uses canonical tenant-scoped personnel.full_name', () => {
+  const frPage = fs.readFileSync(path.join(ROOT, 'app/facilitator-reports/page.tsx'), 'utf8');
+  assert(frPage.includes("select('id, full_name, job_title, employment_status')"));
+  assert(frPage.includes(".eq('tenant_id', session.tenantId)"));
+  assert(!frPage.includes("select('id, name, first_name, last_name, role, status')"));
 });
 
 console.log(`\nPROD_OPS_03A_READONLY_SUMMARY|PASSED=${passed}|FAILED=0|TOTAL=${passed}`);
