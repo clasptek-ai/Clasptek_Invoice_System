@@ -101,7 +101,7 @@ export function StudentDrawer({
     <div className="cp-modal-overlay" style={{ zIndex: 1000 }} onClick={onClose}>
       <div
         className="cp-modal"
-        style={{ maxWidth: '880px', width: '95%', maxHeight: '92vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+        style={{ maxWidth: 'min(880px, calc(100vw - 24px))', width: '95%', maxHeight: 'calc(100dvh - 24px)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
         onClick={(e) => e.stopPropagation()}
       >
         {isLoading ? (

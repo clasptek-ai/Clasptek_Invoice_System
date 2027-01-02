@@ -920,6 +920,7 @@ code, pre, kbd {
     position: sticky;
     top: 0;
     height: 100vh;
+    height: 100dvh;
     z-index: 100;
     flex-shrink: 0;
   }
@@ -931,6 +932,7 @@ code, pre, kbd {
     top: 0;
     bottom: 0;
     height: 100vh !important;
+    height: 100dvh !important;
     width: 260px !important;
     z-index: 1100 !important;
     transform: translateX(0) !important;
@@ -1009,15 +1011,18 @@ code, pre, kbd {
     padding: 12px 10px !important;
     max-width: 100%;
     min-width: 0;
+    min-height: 0;
     overflow-x: hidden;
+    touch-action: pan-y;
   }
 
-  /* 4. Cards Responsive Fitting */
+  /* 4. Cards Responsive Fitting (preserve internal table horizontal scroll & vertical page scroll) */
   .cp-card {
     padding: 14px 12px !important;
     max-width: 100% !important;
+    min-width: 0 !important;
     box-sizing: border-box !important;
-    overflow: hidden;
+    overflow: visible;
   }
 
   /* 5. Mobile Grid Overrides (Prevent Minmax Overflow) */
