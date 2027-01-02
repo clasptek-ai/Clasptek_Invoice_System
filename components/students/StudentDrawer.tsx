@@ -18,6 +18,7 @@ import { AddEnrolmentModal } from './AddEnrolmentModal';
 interface StudentDrawerProps {
   dossier: StudentDossier | null;
   isLoading?: boolean;
+  initialEditMode?: boolean;
   onClose: () => void;
   onStudentUpdated?: (updated: Student) => void;
   onRefreshDossier?: () => void;
@@ -43,6 +44,7 @@ function fmtDate(iso: string | null): string {
 export function StudentDrawer({
   dossier,
   isLoading,
+  initialEditMode = false,
   onClose,
   onStudentUpdated,
   onRefreshDossier,
@@ -50,7 +52,7 @@ export function StudentDrawer({
   const [activeTab, setActiveTab] = useState<'bio' | 'profile' | 'sponsor' | 'academic' | 'finance' | 'audit'>('bio');
   const [currentDossier, setCurrentDossier] = useState<StudentDossier | null>(dossier);
   const [currentStudent, setCurrentStudent] = useState<Student | null>(dossier?.student || null);
-  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isEditModalOpen, setIsEditModalOpen] = useState(initialEditMode);
   const [isEnrolModalOpen, setIsEnrolModalOpen] = useState(false);
 
   useEffect(() => {
@@ -59,8 +61,11 @@ export function StudentDrawer({
       if (dossier.student) {
         setCurrentStudent(dossier.student);
       }
+      if (initialEditMode) {
+        setIsEditModalOpen(true);
+      }
     }
-  }, [dossier]);
+  }, [dossier, initialEditMode]);
 
   const refreshDossier = async () => {
     const sId = currentStudent?.id || currentDossier?.student?.id;

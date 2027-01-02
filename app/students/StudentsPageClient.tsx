@@ -60,6 +60,7 @@ export function StudentsPageClient({
   const [, startTransition] = useTransition();
 
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
+  const [openInEditMode, setOpenInEditMode] = useState<boolean>(false);
   const [dossier, setDossier] = useState<StudentDossier | null>(null);
   const [isLoadingDossier, setIsLoadingDossier] = useState<boolean>(false);
   const [isAddStudentOpen, setIsAddStudentOpen] = useState<boolean>(false);
@@ -203,7 +204,8 @@ export function StudentsPageClient({
     setIsDeleteModalOpen(true);
   }, []);
 
-  const handleOpenProfile = useCallback(async (studentId: string) => {
+  const loadStudentDossier = useCallback(async (studentId: string, editMode: boolean) => {
+    setOpenInEditMode(editMode);
     setSelectedStudentId(studentId);
     setIsLoadingDossier(true);
     try {
@@ -221,8 +223,17 @@ export function StudentsPageClient({
     }
   }, []);
 
+  const handleOpenProfile = useCallback((studentId: string) => {
+    void loadStudentDossier(studentId, false);
+  }, [loadStudentDossier]);
+
+  const handleEditStudent = useCallback((studentId: string) => {
+    void loadStudentDossier(studentId, true);
+  }, [loadStudentDossier]);
+
   const handleCloseDrawer = useCallback(() => {
     setSelectedStudentId(null);
+    setOpenInEditMode(false);
     setDossier(null);
   }, []);
 
@@ -393,7 +404,7 @@ export function StudentsPageClient({
           isAllSelected={isAllSelected}
           isIndeterminate={isIndeterminate}
           onOpenProfile={handleOpenProfile}
-          onEditStudent={handleOpenProfile}
+          onEditStudent={handleEditStudent}
           onDeleteStudent={handleOpenSingleDelete}
           canDelete={canDelete}
           sortField={currentSortBy}
@@ -417,6 +428,7 @@ export function StudentsPageClient({
         <StudentDrawer
           dossier={dossier}
           isLoading={isLoadingDossier}
+          initialEditMode={openInEditMode}
           onClose={handleCloseDrawer}
           onStudentUpdated={() => {
             startTransition(() => router.refresh());
