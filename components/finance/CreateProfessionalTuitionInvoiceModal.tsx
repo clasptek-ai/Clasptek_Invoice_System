@@ -18,6 +18,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import type { Invoice, PaymentAccountData, FinanceSettingsData } from '@/types/finance';
 import { DEFAULT_FINANCE_SETTINGS, DEFAULT_PAYMENT_ACCOUNT } from '@/types/finance';
 import { CanonicalInvoiceDocument } from './CanonicalInvoiceDocument';
+import { ResponsiveDocumentViewer } from './ResponsiveDocumentViewer';
 
 export interface ProgrammeOptionItem {
   id: string;
@@ -638,12 +639,14 @@ export function CreateProfessionalTuitionInvoiceModal({
                 &larr; Return to Invoice Form
               </button>
             </div>
-            <div style={{ flex: 1, overflowY: 'auto', padding: '24px', background: '#F8FAFC' }}>
-              <CanonicalInvoiceDocument
-                invoice={previewInvoiceData}
-                financeSettings={financeSettings || DEFAULT_FINANCE_SETTINGS}
-                paymentAccount={previewInvoiceData.paymentAccountSnapshot}
-              />
+            <div style={{ flex: 1, overflowY: 'auto', padding: '12px', background: '#F8FAFC' }}>
+              <ResponsiveDocumentViewer ariaLabel="Invoice document preview">
+                <CanonicalInvoiceDocument
+                  invoice={previewInvoiceData}
+                  financeSettings={financeSettings || DEFAULT_FINANCE_SETTINGS}
+                  paymentAccount={previewInvoiceData.paymentAccountSnapshot}
+                />
+              </ResponsiveDocumentViewer>
             </div>
             <div
               style={{

@@ -24,6 +24,7 @@ import { AddEnrolmentModal } from '@/components/students/AddEnrolmentModal';
 import { AddCohortModal } from '@/components/cohorts/AddCohortModal';
 import { RecordLifecycleModal, type LifecycleActionType } from '@/components/tables/RecordLifecycleModal';
 import { CanonicalReceiptDocument } from '@/components/finance/CanonicalReceiptDocument';
+import { ResponsiveDocumentViewer } from '@/components/finance/ResponsiveDocumentViewer';
 import { printCanonicalElement } from '@/components/finance/printCanonical';
 import {
   MOCK_PREVIEW_USER,
@@ -979,14 +980,16 @@ export default function PreviewJourneyPage() {
               </div>
             </div>
 
-            <div style={{ padding: '24px', overflowY: 'auto', flex: 1, backgroundColor: '#F8FAFC' }}>
-              <div ref={receiptDocRef}>
-                <CanonicalReceiptDocument
-                  payment={viewingReceipt}
-                  invoice={invoices.find((i) => i.id === viewingReceipt.invoiceId) || null}
-                  financeSettings={MOCK_PREVIEW_SETTINGS}
-                />
-              </div>
+            <div style={{ padding: '12px', overflowY: 'auto', flex: 1, backgroundColor: '#F8FAFC' }}>
+              <ResponsiveDocumentViewer ariaLabel="Receipt preview">
+                <div ref={receiptDocRef}>
+                  <CanonicalReceiptDocument
+                    payment={viewingReceipt}
+                    invoice={invoices.find((i) => i.id === viewingReceipt.invoiceId) || null}
+                    financeSettings={MOCK_PREVIEW_SETTINGS}
+                  />
+                </div>
+              </ResponsiveDocumentViewer>
             </div>
           </div>
         </div>

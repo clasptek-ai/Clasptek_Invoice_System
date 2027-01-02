@@ -11,6 +11,7 @@ import type { Payment, FinancialMetrics, PaymentMethod, Invoice } from '@/types/
 import type { FinanceSettingsData } from '@/types/settings';
 import { downloadSafeCsv } from '@/lib/utils/csv';
 import { CanonicalReceiptDocument } from '@/components/finance/CanonicalReceiptDocument';
+import { ResponsiveDocumentViewer } from '@/components/finance/ResponsiveDocumentViewer';
 import { printCanonicalElement } from '@/components/finance/printCanonical';
 import { usePagination } from '@/lib/hooks/usePagination';
 import { Pagination } from '@/components/tables/Pagination';
@@ -1035,13 +1036,15 @@ export function PaymentsPageClient({
             </div>
 
             <div className="cp-modal-body cp-doc-scroll-wrap">
-              <div ref={receiptDocRef}>
-                <CanonicalReceiptDocument
-                  payment={selectedReceipt}
-                  invoice={matchingInvoice}
-                  financeSettings={financeSettings}
-                />
-              </div>
+              <ResponsiveDocumentViewer ariaLabel="Receipt preview">
+                <div ref={receiptDocRef}>
+                  <CanonicalReceiptDocument
+                    payment={selectedReceipt}
+                    invoice={matchingInvoice}
+                    financeSettings={financeSettings}
+                  />
+                </div>
+              </ResponsiveDocumentViewer>
             </div>
 
             <div className="cp-modal-footer no-print">

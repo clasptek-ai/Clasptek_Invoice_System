@@ -15,6 +15,7 @@ import { Pagination } from '@/components/tables/Pagination';
 import { TableSelectionBar } from '@/components/tables/TableSelectionBar';
 import { RecordLifecycleModal } from '@/components/tables/RecordLifecycleModal';
 import { CanonicalPayslipDocument } from '@/components/payroll/CanonicalPayslipDocument';
+import { ResponsiveDocumentViewer } from '@/components/finance/ResponsiveDocumentViewer';
 import { printCanonicalElement } from '@/components/finance/printCanonical';
 
 interface PayrollPageClientProps {
@@ -1093,13 +1094,15 @@ export function PayrollPageClient({
             </div>
 
             <div className="cp-modal-body cp-doc-scroll-wrap">
-              <div ref={payslipDocRef}>
-                <CanonicalPayslipDocument
-                  payslip={selectedPayslip}
-                  personnel={personnel}
-                  financeSettings={financeSettings}
-                />
-              </div>
+              <ResponsiveDocumentViewer ariaLabel="Payslip preview">
+                <div ref={payslipDocRef}>
+                  <CanonicalPayslipDocument
+                    payslip={selectedPayslip}
+                    personnel={personnel}
+                    financeSettings={financeSettings}
+                  />
+                </div>
+              </ResponsiveDocumentViewer>
             </div>
 
             <div className="cp-modal-footer no-print">

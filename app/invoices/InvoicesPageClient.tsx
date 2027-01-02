@@ -11,6 +11,7 @@ import type { Invoice, Customer, FinancialMetrics } from '@/types/finance';
 import type { FinanceSettingsData, PaymentAccountData } from '@/types/settings';
 import { downloadSafeCsv } from '@/lib/utils/csv';
 import { CanonicalInvoiceDocument } from '@/components/finance/CanonicalInvoiceDocument';
+import { ResponsiveDocumentViewer } from '@/components/finance/ResponsiveDocumentViewer';
 import { printCanonicalElement } from '@/components/finance/printCanonical';
 import { CreateProfessionalTuitionInvoiceModal } from '@/components/finance/CreateProfessionalTuitionInvoiceModal';
 import { usePagination } from '@/lib/hooks/usePagination';
@@ -908,13 +909,15 @@ export function InvoicesPageClient({
             </div>
 
             <div className="cp-modal-body cp-doc-scroll-wrap">
-              <div ref={invoiceDocRef}>
-                <CanonicalInvoiceDocument
-                  invoice={selectedInvoice}
-                  financeSettings={financeSettings}
-                  paymentAccount={selectedPaymentAccount}
-                />
-              </div>
+              <ResponsiveDocumentViewer ariaLabel="Invoice preview">
+                <div ref={invoiceDocRef}>
+                  <CanonicalInvoiceDocument
+                    invoice={selectedInvoice}
+                    financeSettings={financeSettings}
+                    paymentAccount={selectedPaymentAccount}
+                  />
+                </div>
+              </ResponsiveDocumentViewer>
             </div>
 
             <div className="cp-modal-footer no-print">

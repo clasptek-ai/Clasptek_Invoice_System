@@ -26,6 +26,7 @@ import { NewEnquiryModal } from '@/components/admissions/NewEnquiryModal';
 import { GenerateInvoiceModal } from '@/components/admissions/GenerateInvoiceModal';
 import { ContactFollowUpModal } from '@/components/admissions/ContactFollowUpModal';
 import { CanonicalInvoiceDocument } from '@/components/finance/CanonicalInvoiceDocument';
+import { ResponsiveDocumentViewer } from '@/components/finance/ResponsiveDocumentViewer';
 import { printCanonicalElement } from '@/components/finance/printCanonical';
 import { downloadSafeCsv } from '@/lib/utils/csv';
 import { Pagination } from '@/components/tables/Pagination';
@@ -890,14 +891,16 @@ export function EnquiriesPageClient({
                 ✕
               </button>
             </div>
-            <div className="cp-modal-body cp-doc-scroll-wrap" style={{ padding: '20px', background: '#F8FAFC' }}>
-              <div ref={invoiceDocRef}>
-                <CanonicalInvoiceDocument
-                  invoice={createdInvoiceForPreview}
-                  financeSettings={financeSettings}
-                  paymentAccount={paymentAccounts?.find(a => a.isDefault) || paymentAccounts?.[0]}
-                />
-              </div>
+            <div className="cp-modal-body cp-doc-scroll-wrap" style={{ padding: '12px', background: '#F8FAFC' }}>
+              <ResponsiveDocumentViewer ariaLabel="Invoice preview">
+                <div ref={invoiceDocRef}>
+                  <CanonicalInvoiceDocument
+                    invoice={createdInvoiceForPreview}
+                    financeSettings={financeSettings}
+                    paymentAccount={paymentAccounts?.find(a => a.isDefault) || paymentAccounts?.[0]}
+                  />
+                </div>
+              </ResponsiveDocumentViewer>
             </div>
             <div
               className="cp-modal-footer"

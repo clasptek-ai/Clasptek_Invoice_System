@@ -2002,8 +2002,63 @@ body.cp-modal-open {
   overflow-y: auto;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 20px;
+  padding: 12px;
   background: #F1F5F9;
+}
+
+.cp-doc-viewer {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  gap: 10px;
+}
+.cp-doc-viewer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  background: #FFFFFF;
+  border: 1px solid var(--border, #E2E8F0);
+  border-radius: var(--radius-xs, 6px);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+.cp-doc-viewer-toolbar .cp-btn {
+  min-height: 32px;
+  min-width: 36px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.cp-doc-viewer-zoom-label {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--primary, #14213D);
+  min-width: 44px;
+  text-align: center;
+}
+.cp-doc-viewer-viewport {
+  width: 100%;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 8px;
+}
+.cp-doc-viewer-canvas {
+  box-sizing: border-box;
+}
+@media (max-width: 600px) {
+  .cp-modal.doc-modal .cp-modal-header,
+  .cp-modal.doc-modal .cp-modal-footer {
+    padding: 10px 12px;
+    flex-wrap: wrap;
+  }
+  .cp-doc-viewer-toolbar .cp-btn {
+    min-height: 38px;
+  }
 }
 
 .cp-doc-paper {
@@ -2381,12 +2436,21 @@ body.cp-modal-open {
   .cp-modal,
   .cp-modal-header,
   .cp-modal-footer,
+  .cp-doc-viewer-toolbar,
   .no-print,
   button,
   nav,
   aside,
   header {
     display: none !important;
+  }
+  .cp-doc-viewer-canvas {
+    transform: none !important;
+    width: 100% !important;
+  }
+  .cp-doc-viewer-spacer {
+    width: 100% !important;
+    height: auto !important;
   }
   #print-root {
     display: block !important;
