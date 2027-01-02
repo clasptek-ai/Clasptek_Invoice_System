@@ -394,7 +394,6 @@ export function StudentsPageClient({
           isIndeterminate={isIndeterminate}
           onOpenProfile={handleOpenProfile}
           onEditStudent={handleOpenProfile}
-          onOpen360={handleOpenProfile}
           onDeleteStudent={handleOpenSingleDelete}
           canDelete={canDelete}
           sortField={currentSortBy}

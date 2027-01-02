@@ -20,7 +20,6 @@ interface StudentTableProps {
   isIndeterminate?: boolean;
   onOpenProfile: (studentId: string) => void;
   onEditStudent?: (studentId: string) => void;
-  onOpen360?: (studentId: string) => void;
   onDeleteStudent?: (studentId: string) => void;
   canDelete?: boolean;
   sortField?: string;
@@ -41,7 +40,6 @@ export function StudentTable({
   isIndeterminate = false,
   onOpenProfile,
   onEditStudent,
-  onOpen360,
   onDeleteStudent,
   canDelete = false,
   sortField,
@@ -283,28 +281,21 @@ export function StudentTable({
                         type="button"
                         className="cp-btn sm secondary btnOpenProfile"
                         onClick={() => onOpenProfile(acc.id)}
-                        title="View Student Dossier & Profile"
+                        title="View Student Profile & Dossier"
+                        aria-label={`View Profile for ${acc.name}`}
                         style={{ padding: '4px 8px', fontSize: '12px', fontWeight: 600 }}
                       >
-                        👤 Profile
+                        👤 View Profile
                       </button>
                       <button
                         type="button"
                         className="cp-btn sm secondary btnEditStudent"
                         onClick={() => (onEditStudent ? onEditStudent(acc.id) : onOpenProfile(acc.id))}
                         title="Edit Student"
+                        aria-label={`Edit ${acc.name}`}
                         style={{ padding: '4px 8px', fontSize: '12px' }}
                       >
                         ✏️ Edit
-                      </button>
-                      <button
-                        type="button"
-                        className="cp-btn sm secondary btnOpenCust360 cp-col-tertiary"
-                        onClick={() => (onOpen360 ? onOpen360(acc.id) : onOpenProfile(acc.id))}
-                        title="Customer 360° View"
-                        style={{ padding: '4px 6px', fontSize: '12px' }}
-                      >
-                        360°
                       </button>
                       {onDeleteStudent && canDelete && (
                         <button
