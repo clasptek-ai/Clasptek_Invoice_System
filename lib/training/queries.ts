@@ -1115,7 +1115,7 @@ export async function saveFacilitatorReport(data: {
         attendance_observations: data.attendanceObservations || '',
         student_participation_notes: data.studentParticipationNotes || '',
         issues_encountered: data.issuesEncountered || '',
-        follow_up_recommendations: data.followUpRecommendations || '',
+        followUpRecommendations: data.followUpRecommendations || '',
         status,
         metadata: {},
         created_at: now,
