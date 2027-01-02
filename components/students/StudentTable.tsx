@@ -228,7 +228,9 @@ export function StudentTable({
                           fontWeight: 600,
                           display: 'inline-block',
                           whiteSpace: 'normal',
-                          lineHeight: 1.25,
+                          borderRadius: '8px',
+                          padding: '4px 8px',
+                          lineHeight: 1.3,
                         }}
                       >
                         {acc.programmes_list}
