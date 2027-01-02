@@ -1,10 +1,9 @@
 /**
- * components/admissions/EnquiryTable.tsx — Phase 3 & 9G
- * Responsive table of enquiries and leads with full data management controls:
- * - Row selection & indeterminate select-all
- * - Search & Filter integration
- * - Quick Action Buttons: View, Follow Up, Generate Invoice, Edit, Safe Delete
- * - Fully responsive desktop/tablet table and mobile card stack
+ * components/admissions/EnquiryTable.tsx — Responsive Enquiries & Leads Directory
+ * Consolidates 10 legacy columns into a compact, zero-overflow 5-column (+ checkbox)
+ * desktop/laptop layout and a complete mobile/tablet card stack (<= 959px).
+ * Preserves all prospect identity, contact, programme, billing, follow-up, sorting,
+ * selection, and authorized actions (View, Follow Up, Invoice, Edit, Delete).
  */
 
 'use client';
@@ -139,20 +138,61 @@ export function EnquiryTable({
 
   return (
     <>
-      {/* Desktop & Tablet Table */}
-      <div className="cp-table-wrap cp-table-desktop" style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
-        <table className="cp-table">
+      <style>{`
+        @media (max-width: 959px) {
+          .enquiry-table-desktop { display: none !important; }
+          .enquiry-cards-mobile { display: flex !important; flex-direction: column; gap: 10px; }
+        }
+        @media (min-width: 960px) {
+          .enquiry-table-desktop { display: block !important; }
+          .enquiry-cards-mobile { display: none !important; }
+        }
+        .enquiry-dir-table {
+          width: 100%;
+          table-layout: fixed;
+          border-collapse: collapse;
+        }
+        .enquiry-dir-table th,
+        .enquiry-dir-table td {
+          vertical-align: top;
+          overflow-wrap: anywhere;
+          word-break: break-word;
+          padding: 10px 8px;
+        }
+        .enquiry-card-item {
+          min-width: 0;
+          max-width: 100%;
+          box-sizing: border-box;
+          overflow-wrap: anywhere;
+          word-break: break-word;
+        }
+        .enquiry-card-actions .cp-btn {
+          min-height: 36px;
+        }
+        @media (max-width: 600px) {
+          .enquiry-card-actions .cp-btn {
+            min-height: 40px;
+          }
+        }
+      `}</style>
+
+      {/* Desktop & Laptop Table (fits cleanly within expanded/collapsed sidebar content width) */}
+      <div
+        className="cp-table-wrap cp-table-desktop enquiry-table-desktop"
+        style={{ width: '100%', maxWidth: '100%', overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}
+      >
+        <table className="cp-table enquiry-dir-table">
           <thead>
             <tr>
               {onToggleSelect && (
-                <th style={{ width: '42px', textAlign: 'center', padding: '8px' }}>
+                <th style={{ width: '38px', textAlign: 'center', padding: '10px 4px' }}>
                   <input
                     type="checkbox"
                     ref={headerCheckboxRef}
                     checked={isAllSelected}
                     onChange={onToggleSelectAll}
                     aria-label="Select all visible enquiries"
-                    style={{ cursor: 'pointer', transform: 'scale(1.15)' }}
+                    style={{ cursor: 'pointer', transform: 'scale(1.1)' }}
                   />
                 </th>
               )}
@@ -163,50 +203,37 @@ export function EnquiryTable({
                   currentSort={sortField}
                   currentOrder={sortOrder}
                   onSort={onSort}
+                  style={{ width: '27%' }}
                 />
               ) : (
-                <th scope="col">Prospect</th>
+                <th scope="col" style={{ width: '27%' }}>Prospect</th>
               )}
-              <th scope="col">Interested Programme</th>
-              <th scope="col">Phone</th>
+              <th scope="col" style={{ width: '19%' }}>Programme</th>
               {onSort ? (
                 <SortableHeader
-                  label="Source"
-                  field="source"
-                  currentSort={sortField}
-                  currentOrder={sortOrder}
-                  onSort={onSort}
-                  className="cp-col-secondary"
-                />
-              ) : (
-                <th scope="col" className="cp-col-secondary">Source</th>
-              )}
-              {onSort ? (
-                <SortableHeader
-                  label="Status"
+                  label="Status & Billing"
                   field="status"
                   currentSort={sortField}
                   currentOrder={sortOrder}
                   onSort={onSort}
+                  style={{ width: '20%' }}
                 />
               ) : (
-                <th scope="col">Status</th>
+                <th scope="col" style={{ width: '20%' }}>Status &amp; Billing</th>
               )}
-              <th scope="col">Billing Status</th>
-              <th scope="col" style={{ textAlign: 'right' }}>Balance Due</th>
               {onSort ? (
                 <SortableHeader
-                  label="Last Follow-up"
+                  label="Follow-up"
                   field="date"
                   currentSort={sortField}
                   currentOrder={sortOrder}
                   onSort={onSort}
-                  className="cp-col-tertiary"
+                  style={{ width: '12%' }}
                 />
               ) : (
-                <th scope="col" className="cp-col-tertiary">Last Follow-up</th>
+                <th scope="col" style={{ width: '12%' }}>Follow-up</th>
               )}
-              <th scope="col" style={{ textAlign: 'center', minWidth: '180px' }}>Actions</th>
+              <th scope="col" style={{ width: '22%', textAlign: 'center' }}>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -228,7 +255,7 @@ export function EnquiryTable({
                   {/* Row Checkbox */}
                   {onToggleSelect && (
                     <td
-                      style={{ textAlign: 'center', width: '42px', padding: '8px' }}
+                      style={{ textAlign: 'center', width: '38px', padding: '10px 4px' }}
                       onClick={(e) => e.stopPropagation()}
                     >
                       <input
@@ -236,34 +263,23 @@ export function EnquiryTable({
                         checked={isSelected}
                         onChange={() => onToggleSelect(enquiry.id)}
                         aria-label={`Select ${enquiry.student_name}`}
-                        style={{ cursor: 'pointer', transform: 'scale(1.15)' }}
+                        style={{ cursor: 'pointer', transform: 'scale(1.1)' }}
                       />
                     </td>
                   )}
 
-                  {/* Prospect */}
+                  {/* Grouped Identity + Contact + Source */}
                   <td>
-                    <div style={{ fontWeight: 700, color: 'var(--text-primary, #0F172A)' }}>
+                    <div style={{ fontWeight: 700, fontSize: '13px', color: 'var(--text-primary, #0F172A)', lineHeight: 1.3 }}>
                       {enquiry.student_name}
                     </div>
                     {enquiry.email && (
-                      <div style={{ fontSize: '11px', color: 'var(--text-muted, #64748B)' }}>
+                      <div style={{ fontSize: '11.5px', color: 'var(--text-muted, #64748B)', marginTop: '2px', lineHeight: 1.35 }}>
                         {enquiry.email}
                       </div>
                     )}
-                  </td>
-
-                  {/* Interested Programme */}
-                  <td style={{ fontSize: '12px', fontWeight: 600 }}>
-                    {enquiry.programme_name ?? (
-                      <span style={{ color: '#94A3B8', fontWeight: 400 }}>Not selected</span>
-                    )}
-                  </td>
-
-                  {/* Phone */}
-                  <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <span style={{ fontSize: '12px', color: 'var(--text-primary)' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', marginTop: '3px' }}>
+                      <span style={{ fontSize: '11.5px', color: 'var(--text-primary)' }}>
                         {enquiry.phone ?? '—'}
                       </span>
                       {wa && (
@@ -292,58 +308,58 @@ export function EnquiryTable({
                         </a>
                       )}
                     </div>
+                    {enquiry.source && (
+                      <div style={{ fontSize: '11px', color: 'var(--text-muted, #64748B)', marginTop: '2px' }}>
+                        Source: {enquiry.source}
+                      </div>
+                    )}
                   </td>
 
-                  {/* Source */}
-                  <td className="cp-col-secondary" style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                    {enquiry.source || '—'}
+                  {/* Interested Programme */}
+                  <td style={{ fontSize: '12px', fontWeight: 600, lineHeight: 1.35 }}>
+                    {enquiry.programme_name ?? (
+                      <span style={{ color: '#94A3B8', fontWeight: 400 }}>Not selected</span>
+                    )}
                   </td>
 
-                  {/* Status */}
+                  {/* Grouped Status + Billing + Balance Due */}
                   <td>
-                    <StatusBadge status={enquiry.status} />
-                  </td>
-
-                  {/* Billing Status */}
-                  <td>
-                    <span
-                      style={{
-                        display: 'inline-block',
-                        fontSize: '11px',
-                        fontWeight: 700,
-                        padding: '2px 8px',
-                        borderRadius: '12px',
-                        backgroundColor: billing.bg,
-                        color: billing.text,
-                        border: `1px solid ${billing.border}`,
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {billing.label}
-                    </span>
-                  </td>
-
-                  {/* Balance Due */}
-                  <td
-                    style={{
-                      textAlign: 'right',
-                      fontWeight: 700,
-                      fontSize: '12.5px',
-                      color: (fin?.balanceDue || 0) > 0 ? 'var(--accent, #C1272D)' : '#059669',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {formatNaira(fin?.balanceDue || 0)}
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                      <StatusBadge status={enquiry.status} />
+                      <span
+                        style={{
+                          display: 'inline-block',
+                          fontSize: '10.5px',
+                          fontWeight: 700,
+                          padding: '2px 7px',
+                          borderRadius: '8px',
+                          backgroundColor: billing.bg,
+                          color: billing.text,
+                          border: `1px solid ${billing.border}`,
+                        }}
+                      >
+                        {billing.label}
+                      </span>
+                      <div
+                        style={{
+                          fontWeight: 700,
+                          fontSize: '12px',
+                          color: (fin?.balanceDue || 0) > 0 ? 'var(--accent, #C1272D)' : '#059669',
+                        }}
+                      >
+                        {formatNaira(fin?.balanceDue || 0)}
+                      </div>
+                    </div>
                   </td>
 
                   {/* Last Follow-up */}
-                  <td className="cp-col-tertiary" style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
+                  <td style={{ fontSize: '11.5px', color: 'var(--text-muted)', lineHeight: 1.35 }}>
                     {formatDate(enquiry.updated_at)}
                   </td>
 
-                  {/* Actions */}
+                  {/* Actions (wrapping flex group — preserves all 5 authorized controls) */}
                   <td style={{ textAlign: 'center' }}>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', flexWrap: 'nowrap' }}>
+                    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
                       <button
                         type="button"
                         className="cp-btn sm secondary"
@@ -351,7 +367,7 @@ export function EnquiryTable({
                           e.stopPropagation();
                           onSelect(enquiry);
                         }}
-                        style={{ padding: '3px 7px', fontSize: '11px', fontWeight: 600 }}
+                        style={{ padding: '4px 8px', fontSize: '11px', fontWeight: 600 }}
                         title="View prospect snapshot"
                       >
                         View
@@ -364,7 +380,7 @@ export function EnquiryTable({
                           if (onFollowUp) onFollowUp(enquiry);
                           else onSelect(enquiry);
                         }}
-                        style={{ padding: '3px 7px', fontSize: '11px', fontWeight: 600, color: 'var(--primary, #0284C7)' }}
+                        style={{ padding: '4px 8px', fontSize: '11px', fontWeight: 600, color: 'var(--primary, #0284C7)' }}
                         title="Log admissions follow-up"
                       >
                         Follow Up
@@ -376,7 +392,7 @@ export function EnquiryTable({
                           e.stopPropagation();
                           if (onGenerateInvoice) onGenerateInvoice(enquiry);
                         }}
-                        style={{ padding: '3px 7px', fontSize: '11px', fontWeight: 700, whiteSpace: 'nowrap' }}
+                        style={{ padding: '4px 8px', fontSize: '11px', fontWeight: 700 }}
                         title="Generate tuition invoice"
                       >
                         Invoice
@@ -389,7 +405,7 @@ export function EnquiryTable({
                             e.stopPropagation();
                             onEditEnquiry(enquiry);
                           }}
-                          style={{ padding: '3px 6px', fontSize: '11px' }}
+                          style={{ padding: '4px 7px', fontSize: '11px' }}
                           title="Edit Enquiry"
                         >
                           Edit
@@ -403,7 +419,7 @@ export function EnquiryTable({
                             e.stopPropagation();
                             onDeleteEnquiry(enquiry);
                           }}
-                          style={{ padding: '3px 6px', fontSize: '11px', color: '#DC2626' }}
+                          style={{ padding: '4px 7px', fontSize: '11px', color: '#DC2626' }}
                           title="Delete Enquiry"
                         >
                           Delete
@@ -418,8 +434,8 @@ export function EnquiryTable({
         </table>
       </div>
 
-      {/* Mobile Card Stack */}
-      <div className="cp-cards-mobile" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+      {/* Mobile & Compact Tablet Card Stack (<= 959px) */}
+      <div className="cp-cards-mobile enquiry-cards-mobile" style={{ width: '100%', maxWidth: '100%' }}>
         {enquiries.map((enquiry) => {
           const isSelected = selectedIds.has(enquiry.id);
           const wa = formatWhatsApp(enquiry.phone);
@@ -429,11 +445,14 @@ export function EnquiryTable({
           return (
             <div
               key={enquiry.id}
-              className="cp-card"
+              className="cp-card enquiry-card-item"
               style={{
                 padding: '14px',
                 cursor: 'pointer',
-                border: isSelected ? '1px solid #3B82F6' : undefined,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+                borderLeft: isSelected ? '4px solid #3B82F6' : undefined,
                 backgroundColor: isSelected ? 'rgba(59, 130, 246, 0.03)' : undefined,
               }}
               onClick={() => onSelect(enquiry)}
@@ -442,113 +461,162 @@ export function EnquiryTable({
               onKeyDown={(e) => e.key === 'Enter' && onSelect(enquiry)}
               aria-label={`View enquiry for ${enquiry.student_name}`}
             >
-              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '8px', marginBottom: '8px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  {onToggleSelect && (
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      onChange={(e) => {
-                        e.stopPropagation();
-                        onToggleSelect(enquiry.id);
-                      }}
-                      aria-label={`Select ${enquiry.student_name}`}
-                      style={{ cursor: 'pointer', transform: 'scale(1.15)' }}
-                    />
-                  )}
-                  <div>
-                    <p style={{ fontWeight: 700, fontSize: '14px', color: 'var(--text-primary, #0F172A)', margin: 0 }}>
-                      {enquiry.student_name}
-                    </p>
-                    <p style={{ fontSize: '12px', color: 'var(--text-muted, #64748B)', margin: '2px 0 0 0' }}>
-                      {enquiry.programme_name ?? 'No programme selected'}
-                    </p>
-                  </div>
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
-                  <StatusBadge status={enquiry.status} />
-                  <span
-                    style={{
-                      fontSize: '10px',
-                      fontWeight: 700,
-                      padding: '1px 6px',
-                      borderRadius: '8px',
-                      backgroundColor: billing.bg,
-                      color: billing.text,
-                      border: `1px solid ${billing.border}`,
-                    }}
-                  >
-                    {billing.label}
-                  </span>
+              {/* Header: Checkbox + Prospect Name/Programme */}
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', minWidth: 0 }}>
+                {onToggleSelect && (
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => onToggleSelect(enquiry.id)}
+                    aria-label={`Select ${enquiry.student_name}`}
+                    style={{ cursor: 'pointer', marginTop: '3px', transform: 'scale(1.15)', flexShrink: 0 }}
+                  />
+                )}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <p style={{ fontWeight: 700, fontSize: '14.5px', color: 'var(--text-primary, #0F172A)', margin: 0, lineHeight: 1.3 }}>
+                    {enquiry.student_name}
+                  </p>
+                  <p style={{ fontSize: '12px', color: 'var(--text-muted, #64748B)', margin: '2px 0 0 0', lineHeight: 1.35 }}>
+                    {enquiry.programme_name ?? 'No programme selected'}
+                  </p>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: 'var(--text-muted, #64748B)', marginBottom: '8px' }}>
-                <span>Balance: <strong style={{ color: (fin?.balanceDue || 0) > 0 ? 'var(--accent, #C1272D)' : '#059669' }}>{formatNaira(fin?.balanceDue || 0)}</strong></span>
-                <span>{enquiry.source || 'Direct'}</span>
+              {/* Status + Billing Pills */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
+                <StatusBadge status={enquiry.status} />
+                <span
+                  style={{
+                    fontSize: '10.5px',
+                    fontWeight: 700,
+                    padding: '2px 7px',
+                    borderRadius: '8px',
+                    backgroundColor: billing.bg,
+                    color: billing.text,
+                    border: `1px solid ${billing.border}`,
+                  }}
+                >
+                  {billing.label}
+                </span>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '10px', paddingTop: '8px', borderTop: '1px solid var(--border)' }}>
-                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              {/* Contact Details */}
+              <div style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.35 }}>
+                {enquiry.email && <div>{enquiry.email}</div>}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <span>{enquiry.phone ?? 'No phone on file'}</span>
                   {wa && (
-                    <a href={wa} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()} style={{ textDecoration: 'none', color: '#16A34A', display: 'inline-flex' }} aria-label="WhatsApp">
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <a
+                      href={wa}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ textDecoration: 'none', color: '#16A34A', display: 'inline-flex', alignItems: 'center' }}
+                      aria-label={`WhatsApp ${enquiry.student_name}`}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                         <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
                       </svg>
                     </a>
                   )}
-                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{formatDate(enquiry.updated_at)}</span>
                 </div>
-                <div style={{ display: 'flex', gap: '4px' }}>
+              </div>
+
+              {/* Financial & Source Summary */}
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '6px',
+                  fontSize: '12px',
+                  color: 'var(--text-muted, #64748B)',
+                  background: 'var(--surface-1, #F8FAFC)',
+                  padding: '8px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <span>Balance: <strong style={{ color: (fin?.balanceDue || 0) > 0 ? 'var(--accent, #C1272D)' : '#059669' }}>{formatNaira(fin?.balanceDue || 0)}</strong></span>
+                <span>{enquiry.source || 'Direct'} &middot; {formatDate(enquiry.updated_at)}</span>
+              </div>
+
+              {/* Actions (all 5 authorized controls, wrapped & touch-friendly) */}
+              <div
+                className="enquiry-card-actions"
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  gap: '6px',
+                  paddingTop: '8px',
+                  borderTop: '1px solid var(--border)',
+                }}
+              >
+                <button
+                  type="button"
+                  className="cp-btn sm secondary"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelect(enquiry);
+                  }}
+                  style={{ padding: '5px 10px', fontSize: '11.5px', fontWeight: 600 }}
+                >
+                  View
+                </button>
+                <button
+                  type="button"
+                  className="cp-btn sm secondary"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onFollowUp) onFollowUp(enquiry);
+                    else onSelect(enquiry);
+                  }}
+                  style={{ padding: '5px 10px', fontSize: '11.5px', fontWeight: 600, color: 'var(--primary, #0284C7)' }}
+                  title="Contact prospect and log follow-up"
+                >
+                  Follow Up
+                </button>
+                <button
+                  type="button"
+                  className="cp-btn sm accent"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onGenerateInvoice) onGenerateInvoice(enquiry);
+                  }}
+                  style={{ padding: '5px 10px', fontSize: '11.5px', fontWeight: 700 }}
+                >
+                  Invoice
+                </button>
+                {canEdit && onEditEnquiry && (
                   <button
                     type="button"
                     className="cp-btn sm secondary"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onSelect(enquiry);
+                      onEditEnquiry(enquiry);
                     }}
-                    style={{ padding: '3px 8px', fontSize: '11px' }}
+                    style={{ padding: '5px 10px', fontSize: '11.5px' }}
+                    title="Edit Enquiry"
                   >
-                    View
+                    Edit
                   </button>
+                )}
+                {canDelete && onDeleteEnquiry && (
                   <button
                     type="button"
                     className="cp-btn sm secondary"
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (onFollowUp) onFollowUp(enquiry);
-                      else onSelect(enquiry);
+                      onDeleteEnquiry(enquiry);
                     }}
-                    style={{ padding: '3px 8px', fontSize: '11px', fontWeight: 600, color: 'var(--primary, #0284C7)' }}
-                    title="Contact prospect and log follow-up"
+                    style={{ padding: '5px 10px', fontSize: '11.5px', color: '#DC2626' }}
                   >
-                    Follow Up
+                    Delete
                   </button>
-                  <button
-                    type="button"
-                    className="cp-btn sm accent"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (onGenerateInvoice) onGenerateInvoice(enquiry);
-                    }}
-                    style={{ padding: '3px 8px', fontSize: '11px', fontWeight: 700 }}
-                  >
-                    Invoice
-                  </button>
-                  {canDelete && onDeleteEnquiry && (
-                    <button
-                      type="button"
-                      className="cp-btn sm secondary"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteEnquiry(enquiry);
-                      }}
-                      style={{ padding: '3px 6px', fontSize: '11px', color: '#DC2626' }}
-                    >
-                      Delete
-                    </button>
-                  )}
-                </div>
+                )}
               </div>
             </div>
           );
