@@ -233,7 +233,11 @@ export function CohortTable({
                     </span>
                   </td>
                   <td className="cp-col-secondary" style={{ fontSize: '12.5px' }}>
-                    {c.lead_facilitator_name || (
+                    {c.lead_facilitator_name ? (
+                      c.lead_facilitator_name
+                    ) : c.lead_facilitator_id ? (
+                      <span style={{ color: '#B45309' }}>Facilitator unavailable</span>
+                    ) : (
                       <span style={{ color: 'var(--text-secondary)' }}>Unassigned</span>
                     )}
                   </td>

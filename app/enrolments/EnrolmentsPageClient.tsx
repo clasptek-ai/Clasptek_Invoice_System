@@ -59,6 +59,7 @@ export function EnrolmentsPageClient({
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [detailsEnrolment, setDetailsEnrolment] = useState<Enrolment | null>(null);
 
   const handleSort = useCallback(
     (field: string) => {
@@ -414,17 +415,14 @@ export function EnrolmentsPageClient({
           />
         </div>
 
-        {/* Register Table */}
+        {/* Register Table (PROD-OPS-03A: read-only Details; buggy row->bulk status action removed) */}
         <EnrolmentTable
           enrolments={enrolments}
           selectedIds={selectedIds}
+          onSelectEnrolment={(en) => setDetailsEnrolment(en)}
           onToggleSelect={handleToggleSelect}
           onToggleSelectAll={handleToggleSelectAll}
           isAllSelected={isAllSelected}
-          onEditStatus={(en) => {
-            const nextStatus = en.status === 'ACTIVE' ? 'COMPLETED' : 'ACTIVE';
-            handleBulkStatusChange(nextStatus);
-          }}
           onWithdrawEnrolment={(en) => handleOpenWithdraw([en.id], `${en.enrolment_number} (${en.student_name})`)}
           sortField={currentSortBy}
           sortOrder={currentSortOrder}
@@ -455,6 +453,43 @@ export function EnrolmentsPageClient({
         onClose={() => setLifecycleModal((prev) => ({ ...prev, isOpen: false }))}
         onConfirm={handleConfirmLifecycleAction}
       />
+
+      {/* Row-Level Enrolment Details Modal (Read-Only, Zero DB Mutations) */}
+      {detailsEnrolment && (
+        <div
+          className="cp-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Enrolment Details"
+          style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 50, padding: '16px' }}
+          onClick={() => setDetailsEnrolment(null)}
+        >
+          <div
+            className="cp-card"
+            style={{ width: '100%', maxWidth: '520px', padding: '20px', background: 'var(--surface, #fff)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '12px' }}>
+              Enrolment Details — {detailsEnrolment.enrolment_number || detailsEnrolment.id}
+            </h2>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '13px' }}>
+              <div><strong>Student:</strong><div>{detailsEnrolment.student_name || '—'}</div></div>
+              <div><strong>Email:</strong><div>{detailsEnrolment.student_email || '—'}</div></div>
+              <div><strong>Programme:</strong><div>{detailsEnrolment.programme_name || 'Not specified'}</div></div>
+              <div><strong>Cohort:</strong><div>{detailsEnrolment.cohort_name || '—'}</div></div>
+              <div><strong>Status:</strong><div>{detailsEnrolment.status}</div></div>
+              <div><strong>Agreed Tuition:</strong><div>₦{Number(detailsEnrolment.agreed_tuition_fee || 0).toLocaleString()}</div></div>
+              <div><strong>Attendance:</strong><div>{Number(detailsEnrolment.completion_attendance_pct || 0)}%</div></div>
+              <div><strong>Completion:</strong><div>{detailsEnrolment.completion_status || 'NOT_ELIGIBLE'}</div></div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '16px' }}>
+              <button type="button" className="cp-btn sm secondary" onClick={() => setDetailsEnrolment(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
